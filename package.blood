@@ -1,0 +1,6 @@
+Package {
+    name: "boodle"
+    version: "0.1.0"
+    entry: "boodle.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}
