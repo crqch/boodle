@@ -1,0 +1,120 @@
+namespace boodle.paths
+
+const APP_NAME: str = "boodle"
+
+pub fn xdg_dir_from(env_value: Option<str>, home: Option<str>, fallback: str) -> Option<str> {
+    if env_value is .Some(dir) && !dir.is_empty() {
+        return .Some(dir.clone())
+    }
+    if home is .Some(h) && !h.is_empty() {
+        return .Some(std.path.join(h, fallback))
+    }
+    .None
+}
+
+pub fn config_path_in(config_home: Option<str>, home: Option<str>) -> Option<str> {
+    match xdg_dir_from(config_home, home, ".config") {
+        .Some(dir) => .Some(std.path.join(std.path.join(dir, APP_NAME), "config.json")),
+        .None => .None
+    }
+}
+
+pub fn session_path_in(data_home: Option<str>, home: Option<str>) -> Option<str> {
+    match xdg_dir_from(data_home, home, ".local/share") {
+        .Some(dir) => .Some(std.path.join(std.path.join(dir, APP_NAME), "session.json")),
+        .None => .None
+    }
+}
+
+pub fn cache_dir_in(cache_home: Option<str>, home: Option<str>) -> Option<str> {
+    match xdg_dir_from(cache_home, home, ".cache") {
+        .Some(dir) => .Some(std.path.join(dir, APP_NAME)),
+        .None => .None
+    }
+}
+
+pub fn default_download_dir_in(
+    download_dir: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    if download_dir is .Some(dir) && !dir.is_empty() {
+        return .Some(std.path.join(dir, APP_NAME))
+    }
+    if home is .Some(h) && !h.is_empty() {
+        return .Some(std.path.join(std.path.join(h, "Downloads"), APP_NAME))
+    }
+    .None
+}
+
+pub fn config_path() -> Option<str> needs { std.sys.Env } {
+    config_path_in(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+}
+
+pub fn session_path() -> Option<str> needs { std.sys.Env } {
+    session_path_in(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+}
+
+pub fn cache_dir() -> Option<str> needs { std.sys.Env } {
+    cache_dir_in(std.sys.Env.var("XDG_CACHE_HOME"), std.sys.Env.var("HOME"))
+}
+
+pub fn default_download_dir() -> Option<str> needs { std.sys.Env } {
+    default_download_dir_in(std.sys.Env.var("XDG_DOWNLOAD_DIR"), std.sys.Env.var("HOME"))
+}
+
+/// Atomically writes `bytes` to `path`, creating missing parent directories.
+/// `secret` files are created with mode 0600.
+pub fn write_atomic(
+    path: str,
+    bytes: [u8],
+    secret: bool,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let mode: u32 = if secret { 0o600 } else { 0o644 }
+    let f = std.sys.AtomicFile.create(path, mode)?
+    let write_failed: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(f, bytes)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if write_failed is .Some(err) {
+        std.sys.AtomicFile.abort(move f)
+        fail err
+    }
+    std.sys.AtomicFile.commit_durable(f, .Stable)?
+}
+
+test "session path follows XDG_DATA_HOME then HOME" {
+    let with_xdg = session_path_in(.Some("/data/xdg"), .Some("/home/me"))
+    assert with_xdg == .Some("/data/xdg/boodle/session.json")
+    let with_home = session_path_in(.None, .Some("/home/me"))
+    assert with_home == .Some("/home/me/.local/share/boodle/session.json")
+    let none = session_path_in(.None, .None)
+    assert none == .None
+}
+
+test "empty XDG variable falls back to HOME" {
+    let p = session_path_in(.Some(""), .Some("/home/me"))
+    assert p == .Some("/home/me/.local/share/boodle/session.json")
+}
+
+test "download dir follows XDG_DOWNLOAD_DIR then HOME" {
+    let d = default_download_dir_in(.Some("/mnt/files"), .None)
+    assert d == .Some("/mnt/files/boodle")
+    let h = default_download_dir_in(.None, .Some("/home/me"))
+    assert h == .Some("/home/me/Downloads/boodle")
+}
+
+test "write_atomic creates parents and keeps mode 0600 for secrets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("boodle")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let target = std.path.join(tmp.path(), "nested/session.json")
+        write_atomic(target, "secret", true)?
+        let stat = std.sys.Fs.lstat(target)?
+        assert (stat.mode & 0o777) == 0o600
+        assert std.sys.Fs.read_text(target)? == "secret"
+    }
+}

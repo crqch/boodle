@@ -1,0 +1,608 @@
+namespace boodle.moodle
+
+const MOBILE_SERVICE: str = "moodle_mobile_app"
+const USER_AGENT: str = "boodle/0.1.0"
+
+@derive(std.Eq, std.Show)
+pub struct ParsedToken {
+    pub wstoken: str
+    pub privatetoken: Option<str>
+    pub signature: Option<str>
+}
+
+@derive(std.Json, std.Show)
+pub struct SiteInfo {
+    pub sitename: str
+    pub username: str
+    pub fullname: str
+    pub userid: u64
+    pub siteurl: Option<str>
+    pub release: Option<str>
+}
+
+@derive(std.Json)
+priv struct TokenEndpointResponse {
+    token: Option<str>
+    privatetoken: Option<str>
+    error: Option<str>
+    errorcode: Option<str>
+}
+
+@derive(std.Json)
+priv struct RawCourse {
+    id: u64
+    shortname: Option<str>
+    fullname: Option<str>
+    displayname: Option<str>
+    summary: Option<str>
+    isfavourite: Option<bool>
+    hidden: Option<bool>
+    progress: Option<f64>
+    format: Option<str>
+    startdate: Option<i64>
+    enddate: Option<i64>
+}
+
+@derive(std.Eq, std.Show)
+pub struct Course {
+    pub id: u64
+    pub shortname: str
+    pub fullname: str
+    pub summary: str
+    pub is_favourite: bool
+    pub hidden: bool
+    pub progress: Option<f64>
+    pub format: Option<str>
+    pub startdate: Option<i64>
+    pub enddate: Option<i64>
+}
+
+pub struct MoodleClient {
+    pub base_url: str
+    pub wstoken: str
+}
+
+pub fn normalize_base_url(raw: str) -> str fails { boodle.error.Error } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail boodle.error.Error.InvalidUrl("URL cannot be empty")
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.clone()
+    } else {
+        "https://$trimmed"
+    }
+    let parsed = try {
+        std.url.parse(with_scheme)?
+    } catch {
+        std.Malformed { .. } => fail boodle.error.Error.InvalidUrl("could not parse URL")
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail boodle.error.Error.InvalidUrl("unsupported scheme '${parsed.scheme}'")
+    }
+    if parsed.host.is_empty() {
+        fail boodle.error.Error.InvalidUrl("missing host")
+    }
+    let full = parsed.text
+    let end = full.len()
+    for i in 0..full.len() {
+        let b = full.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    while end > 0 && full.byte(end - 1) == '/' {
+        end -= 1
+    }
+    full[0..end].clone()
+}
+
+pub fn generate_passport() -> str needs { std.sys.Clock } {
+    let nanos = std.sys.Clock.wall().ns
+    let pid = std.os.current_pid()
+    "${nanos}${pid}"
+}
+
+pub fn build_sso_launch_url(base_url: str, passport: str) -> str fails { boodle.error.Error } {
+    let base = normalize_base_url(base_url)?
+    let url = "$base/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport="
+    std.url.encode_form(mut url, passport)
+    url.push("&urlscheme=moodlemobile")
+    url
+}
+
+pub fn parse_token_input(raw: str) -> ParsedToken fails { boodle.error.Error } {
+    let trimmed = raw.trim().trim_matches("\"'")
+    if trimmed.is_empty() {
+        fail boodle.error.Error.InvalidToken("input is empty")
+    }
+    if extract_mobile_token_payload(trimmed) is .Some(encoded) {
+        return decode_mobile_token_payload(encoded)?
+    }
+    let direct: Option<ParsedToken> = try {
+        .Some(decode_mobile_token_payload(trimmed)?)
+    } catch {
+        boodle.error.Error.InvalidToken(_) => .None,
+        _ => ?
+    }
+    if direct is .Some(parsed) {
+        return parsed
+    }
+    if trimmed.split_whitespace().len() == 1 && !trimmed.contains("://") {
+        return ParsedToken {
+            wstoken: trimmed.clone(),
+            privatetoken: .None,
+            signature: .None,
+        }
+    }
+    fail boodle.error.Error.InvalidToken("expected a moodlemobile://token=... URL or a raw wstoken")
+}
+
+priv fn extract_mobile_token_payload(input: str) -> Option<str> {
+    let at = try { std.text.find(input, "token=")? } catch { std.NotFound { .. } => input.len() }
+    if at == input.len() {
+        return .None
+    }
+    let after = input[at + 6..input.len()]
+    let end = after.len()
+    for i in 0..after.len() {
+        let b = after.byte(i)
+        if b == '&' || b == '#' || b == ' ' {
+            end = i
+            break
+        }
+    }
+    if end == 0 {
+        return .None
+    }
+    .Some(percent_decode(after[0..end]))
+}
+
+priv fn base64_try(s: [u8], alphabet: std.enc.Base64) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec_with(s, alphabet, .Strict)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    out
+}
+
+priv fn decode_base64_any(s: [u8]) -> Option<Vec<u8>> {
+    if base64_try(s, .Standard) is .Some(v) {
+        return .Some(v)
+    }
+    if base64_try(s, .StandardNoPad) is .Some(v) {
+        return .Some(v)
+    }
+    if base64_try(s, .Url) is .Some(v) {
+        return .Some(v)
+    }
+    if base64_try(s, .UrlNoPad) is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn decode_mobile_token_payload(encoded: str) -> ParsedToken fails { boodle.error.Error } {
+    let bytes = std.bytes.of_str(encoded)
+    let decoded_bytes = match decode_base64_any(bytes.view_of()) {
+        .Some(v) => v,
+        .None => fail boodle.error.Error.InvalidToken("could not base64-decode mobile token")
+    }
+    let decoded = try {
+        std.text.from_utf8_slice(decoded_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail boodle.error.Error.InvalidToken("decoded mobile token is not valid UTF-8")
+    }
+    let parts = decoded.split(":::")
+    if parts.len() < 2 || parts.len() > 3 {
+        fail boodle.error.Error.InvalidToken("decoded mobile token does not match signature:::wstoken format")
+    }
+    let signature = parts[0].trim()
+    let wstoken = parts[1].trim()
+    if wstoken.is_empty() {
+        fail boodle.error.Error.InvalidToken("decoded wstoken is empty")
+    }
+    let privatetoken: Option<str> = if parts.len() == 3 {
+        let p = parts[2].trim()
+        if p.is_empty() { .None } else { .Some(p) }
+    } else {
+        .None
+    }
+    let signature: Option<str> = if signature.is_empty() { .None } else { .Some(signature) }
+    ParsedToken { wstoken, privatetoken, signature }
+}
+
+priv fn percent_decode(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == '%' && i + 2 < input.len() {
+            let hi = hex_val(input.byte(i + 1))
+            let lo = hex_val(input.byte(i + 2))
+            match (hi, lo) {
+                (.Some(h), .Some(l)) => {
+                    out.push_byte((h << 4) | l)
+                    i += 3
+                }
+                _ => {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+pub fn check_api_error(text: str) -> () fails { boodle.error.Error } {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = try { c.kind()? } catch { bad => fail boodle.error.from_bad(bad) }
+    if kind is .Object {
+        let errorcode = try { c.opt_str("errorcode")? } catch { bad => fail boodle.error.from_bad(bad) }
+        let exception = try { c.opt_str("exception")? } catch { bad => fail boodle.error.from_bad(bad) }
+        if errorcode is .Some(_) || exception is .Some(_) {
+            let msg = try { c.opt_str("message")? } catch { bad => fail boodle.error.from_bad(bad) }
+            let error_message = msg ?? (exception ?? "unknown error")
+            fail boodle.error.Error.Api { errorcode: errorcode ?? "", message: error_message }
+        }
+    }
+}
+
+priv fn curl_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        match b {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push_byte(b),
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn run_curl(config: str) -> str needs { std.sys.Process } fails { boodle.error.Error } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--fail-with-body")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https,http")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let child = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        err => fail boodle.error.from_io(err)
+    }
+    let write_failed: bool = try {
+        child.write_all(config)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    if write_failed {
+        child.abort()
+        fail boodle.error.Error.Http("failed to send request to curl")
+    }
+    let output = try {
+        child.close()?
+    } catch {
+        err => fail boodle.error.from_io(err)
+    }
+    let status_ok = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !status_ok {
+        let detail = output.stderr.trim()
+        let msg = if detail.is_empty() {
+            "curl request failed"
+        } else {
+            "curl request failed: $detail"
+        }
+        fail boodle.error.Error.Http(msg)
+    }
+    output.stdout.clone()
+}
+
+priv fn curl_post_form(
+    url: str,
+    form: str,
+) -> str needs { std.sys.Process } fails { boodle.error.Error } {
+    let config = "url = \""
+    config.push(curl_quote(url))
+    config.push("\"\ndata-binary = \"")
+    config.push(curl_quote(form))
+    config.push("\"\nuser-agent = \"")
+    config.push(USER_AGENT)
+    config.push("\"\nmax-time = \"30\"\n")
+    run_curl(config)?
+}
+
+pub fn curl_get_text(
+    url: str,
+) -> str needs { std.sys.Process } fails { boodle.error.Error } {
+    let config = "url = \""
+    config.push(curl_quote(url))
+    config.push("\"\nuser-agent = \"")
+    config.push(USER_AGENT)
+    config.push("\"\nmax-time = \"30\"\nlocation\nmax-redirs = \"10\"\n")
+    run_curl(config)?
+}
+
+pub fn MoodleClient.new(
+    base_url: str,
+    wstoken: str,
+) -> MoodleClient fails { boodle.error.Error } {
+    let normalized = normalize_base_url(base_url)?
+    MoodleClient { base_url: normalized, wstoken: wstoken.clone() }
+}
+
+pub fn MoodleClient.base_url(client: MoodleClient) -> str {
+    client.base_url.clone()
+}
+
+pub fn MoodleClient.call<T: std.Json>(
+    client: MoodleClient,
+    wsfunction: str,
+    params: Vec<(str, str)>,
+) -> T needs { std.sys.Process } fails { boodle.error.Error } {
+    let body = ""
+    body.push("wstoken=")
+    std.url.encode_form(mut body, client.wstoken)
+    body.push("&wsfunction=")
+    std.url.encode_form(mut body, wsfunction)
+    body.push("&moodlewsrestformat=json")
+    for (k, v) in params {
+        body.push("&")
+        std.url.encode_form(mut body, k)
+        body.push("=")
+        std.url.encode_form(mut body, v)
+    }
+    let endpoint = "${client.base_url}/webservice/rest/server.php"
+    let text = curl_post_form(endpoint, body)?
+    check_api_error(text)?
+    let parsed = try {
+        std.json.decode<T>(text)?
+    } catch {
+        bad => fail boodle.error.from_bad(bad)
+    }
+    parsed
+}
+
+pub fn MoodleClient.get_site_info(
+    client: MoodleClient,
+) -> SiteInfo needs { std.sys.Process } fails { boodle.error.Error } {
+    client.call<SiteInfo>("core_webservice_get_site_info", [])?
+}
+
+pub fn MoodleClient.get_user_courses(
+    client: MoodleClient,
+    user_id: u64,
+) -> Vec<Course> needs { std.sys.Process } fails { boodle.error.Error } {
+    let uid = "${user_id}"
+    let raw = client.call<Vec<RawCourse>>("core_enrol_get_users_courses", [("userid", uid)])?
+    parse_courses(move raw)
+}
+
+pub fn MoodleClient.authenticated_url(
+    client: MoodleClient,
+    raw_url: str,
+) -> str fails { boodle.error.Error } {
+    let parsed = try {
+        std.url.parse(raw_url)?
+    } catch {
+        std.Malformed { .. } => fail boodle.error.Error.InvalidUrl("could not parse URL")
+    }
+    let query = parsed.query ?? ""
+    let has_token = false
+    for pair in query.split("&") {
+        let at = try { std.text.find(pair, "=")? } catch { std.NotFound { .. } => pair.len() }
+        if pair[0..at] == "token" {
+            has_token = true
+        }
+    }
+    if has_token {
+        parsed.text
+    } else {
+        let url = ""
+        std.url.push_with_query(mut url, parsed.text, "token", client.wstoken)
+        url
+    }
+}
+
+pub fn MoodleClient.fetch_authenticated_text(
+    client: MoodleClient,
+    fileurl: str,
+) -> str needs { std.sys.Process } fails { boodle.error.Error } {
+    let url = client.authenticated_url(fileurl)?
+    curl_get_text(url)?
+}
+
+pub fn login_with_password(
+    base_url: str,
+    username: str,
+    password: str,
+) -> ParsedToken needs { std.sys.Process } fails { boodle.error.Error } {
+    let base = normalize_base_url(base_url)?
+    let body = ""
+    body.push("username=")
+    std.url.encode_form(mut body, username)
+    body.push("&password=")
+    std.url.encode_form(mut body, password)
+    body.push("&service=")
+    std.url.encode_form(mut body, MOBILE_SERVICE)
+    let endpoint = "$base/login/token.php"
+    let text = curl_post_form(endpoint, body)?
+    let payload = try {
+        std.json.decode<TokenEndpointResponse>(text)?
+    } catch {
+        bad => fail boodle.error.from_bad(bad)
+    }
+    if payload.error is .Some(error) {
+        fail boodle.error.Error.Api {
+            errorcode: payload.errorcode ?? "",
+            message: error,
+        }
+    }
+    let wstoken = match payload.token {
+        .Some(token) if !token.is_empty() => token,
+        _ => fail boodle.error.Error.Decode("login/token.php did not return a token")
+    }
+    let privatetoken: Option<str> = match payload.privatetoken {
+        .Some(token) if !token.is_empty() => .Some(token),
+        _ => .None
+    }
+    ParsedToken { wstoken, privatetoken, signature: .None }
+}
+
+priv fn decode_html_entities(input: str) -> str {
+    input.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#039;", "'")
+        .replace("&apos;", "'")
+}
+
+pub fn parse_courses(move raw: Vec<RawCourse>) -> Vec<Course> {
+    let courses: Vec<Course> = []
+    for c in move raw {
+        let displayname = c.displayname ?? ""
+        let fullname = if displayname.trim().is_empty() {
+            c.fullname ?? ""
+        } else {
+            displayname
+        }
+        courses.push(Course {
+            id: c.id,
+            shortname: decode_html_entities(c.shortname ?? ""),
+            fullname: decode_html_entities(fullname),
+            summary: c.summary ?? "",
+            is_favourite: c.isfavourite ?? false,
+            hidden: c.hidden ?? false,
+            progress: c.progress,
+            format: c.format,
+            startdate: c.startdate,
+            enddate: c.enddate,
+        })
+    }
+    courses.sort_by { a, b => 
+        if a.is_favourite != b.is_favourite {
+            if a.is_favourite { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.text.lower(a.fullname).cmp(std.text.lower(b.fullname))
+        }
+    }
+    courses
+}
+
+test "normalize_base_url_handles_bare_hosts_and_trailing_slashes" {
+    assert normalize_base_url("skos.ii.uni.wroc.pl/")? == "https://skos.ii.uni.wroc.pl"
+    assert normalize_base_url("https://example.edu/moodle/?foo=bar#top")? == "https://example.edu/moodle"
+    let bad_scheme: Result<str, boodle.error.Error> = try { .Ok(normalize_base_url("ftp://example.edu")?) } catch { err => .Err(err) }
+    assert bad_scheme is .Err(_)
+    let empty: Result<str, boodle.error.Error> = try { .Ok(normalize_base_url("   ")?) } catch { err => .Err(err) }
+    assert empty is .Err(_)
+}
+
+test "build_sso_launch_url_formats_query" {
+    let url = build_sso_launch_url("skos.ii.uni.wroc.pl", "42")?
+    assert url == "https://skos.ii.uni.wroc.pl/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=42&urlscheme=moodlemobile"
+}
+
+test "parse_token_input_decodes_two_and_three_part_mobile_urls" {
+    let raw_two = std.bytes.of_str("sig123:::wstoken_abc")
+    let two_part = std.enc.base64_str(raw_two.view_of(), .Standard)
+    let parsed = parse_token_input("moodlemobile://token=$two_part")?
+    assert parsed == ParsedToken {
+        wstoken: "wstoken_abc",
+        privatetoken: .None,
+        signature: .Some("sig123"),
+    }
+    let raw_three = std.bytes.of_str("sig123:::wstoken_abc:::priv_xyz")
+    let three_part = std.enc.base64_str(raw_three.view_of(), .Standard)
+    let parsed = parse_token_input("moodlemobile://token=$three_part")?
+    assert parsed == ParsedToken {
+        wstoken: "wstoken_abc",
+        privatetoken: .Some("priv_xyz"),
+        signature: .Some("sig123"),
+    }
+}
+
+test "parse_token_input_handles_percent_encoding_and_raw_tokens" {
+    let raw_sig = std.bytes.of_str("sig:::tok123")
+    let encoded = std.enc.base64_str(raw_sig.view_of(), .Standard).replace("=", "%3D")
+    let parsed = parse_token_input("moodlemobile://token=$encoded")?
+    assert parsed.wstoken == "tok123"
+    let raw = parse_token_input("0123456789abcdef0123456789abcdef")?
+    assert raw.wstoken == "0123456789abcdef0123456789abcdef"
+    assert raw.privatetoken == .None
+}
+
+test "authenticated_url_appends_token_only_when_missing" {
+    let client = MoodleClient { base_url: "https://example.edu", wstoken: "tok" }
+    let added = client.authenticated_url("https://example.edu/pluginfile.php/1/a.pdf?x=1")?
+    assert added == "https://example.edu/pluginfile.php/1/a.pdf?x=1&token=tok"
+    let existing = client.authenticated_url("https://example.edu/pluginfile.php/1/a.pdf?token=keep")?
+    assert existing == "https://example.edu/pluginfile.php/1/a.pdf?token=keep"
+}
+
+test "check_api_error_detects_moodle_exception_payload" {
+    let payload = r#"{"exception":"moodle_exception","errorcode":"invalidtoken","message":"Invalid token - token not found"}"#
+    let err = try {
+        check_api_error(payload)?
+        fail boodle.error.Error.Decode("expected API error")
+    } catch {
+        err => err
+    }
+    assert boodle.error.is_invalid_token(err)
+    assert boodle.error.user_message(err).contains("boodle auth")
+}
+
+test "site info and token responses decode from Moodle JSON" {
+    let info = std.json.decode<SiteInfo>(r#"{"sitename":"Example","username":"ada","fullname":"Ada","userid":7,"siteurl":"https://example.edu"}"#)?
+    assert info.userid == 7
+    assert info.siteurl == .Some("https://example.edu")
+    assert info.release == .None
+    let token = std.json.decode<TokenEndpointResponse>(r#"{"token":"abc","privatetoken":"priv"}"#)?
+    assert token.token == .Some("abc")
+    assert token.privatetoken == .Some("priv")
+    assert token.error == .None
+}
+
+test "parse_courses_sorts_favourites_first_and_decodes_entities" {
+    let raw = std.json.decode<Vec<RawCourse>>(r#"[
+        {"id":2,"shortname":"PF","fullname":"Functional &amp; Logic Programming","isfavourite":false},
+        {"id":1,"shortname":"AiSD","fullname":"Algorithms","isfavourite":true}
+    ]"#)?
+    let courses = parse_courses(move raw)
+    assert courses.len() == 2
+    assert courses[0].id == 1
+    assert courses[1].fullname == "Functional & Logic Programming"
+}

@@ -1,13 +1,367 @@
 namespace boodle
 
-pub fn greet() -> str {
-    "boodle\n"
+const USAGE: str = """
+boodle — terminal client for Moodle (Blood spike)
+
+USAGE:
+    boodle auth [URL] [OPTIONS]         Sign in to a Moodle instance
+    boodle status [--verify]            Show current session and config status
+    boodle courses                      List your Moodle courses
+    boodle fetch <URL>                  Fetch an authenticated Moodle URL to stdout
+    boodle logout                       Remove saved Moodle session
+    boodle --help | --version
+
+AUTH OPTIONS:
+    --password       Use username/password login (login/token.php) instead of SSO
+    --no-browser     Print the SSO launch URL without running xdg-open
+"""
+
+pub struct LineReader {
+    buf: std.bytes.Bytes,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+pub fn LineReader.new() -> LineReader {
+    LineReader { buf: std.bytes.Bytes.new() }
 }
 
-test "greets" {
-    assert greet() == "boodle\n"
+pub fn LineReader.next_line(
+    mut r: LineReader,
+) -> Option<str> needs { std.sys.Stdio } fails { boodle.error.Error } {
+    loop {
+        let nl: Option<u64> = .None
+        for i in 0..r.buf.len() {
+            if r.buf.byte(i) == '\n' {
+                nl = .Some(i)
+                break
+            }
+        }
+        if nl is .Some(at) {
+            let line = std.text.from_utf8_lossy(r.buf.view_of()[0..at])
+            r.buf.consume(at + 1)
+            return .Some(line.trim_end().clone())
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { err => fail boodle.error.from_io(err) }
+        if n == 0 {
+            if r.buf.is_empty() {
+                return .None
+            }
+            let line = std.text.from_utf8_lossy(r.buf.view_of())
+            r.buf.clear()
+            return .Some(line.trim_end().clone())
+        }
+        r.buf.push_bytes(chunk.view_of())
+    }
+}
+
+pub fn LineReader.prompt(
+    mut r: LineReader,
+    prompt: str,
+) -> str needs { std.sys.Stdio } fails { boodle.error.Error } {
+    say(prompt)?
+    match r.next_line()? {
+        .Some(line) => line,
+        .None => ""
+    }
+}
+
+pub fn LineReader.prompt_secret(
+    mut r: LineReader,
+    prompt: str,
+) -> str needs { std.sys.Stdio, std.sys.Process } fails { boodle.error.Error } {
+    say(prompt)?
+    let _ = stty("-echo")
+    let line = match r.next_line()? {
+        .Some(line) => line,
+        .None => ""
+    }
+    let _ = stty("echo")
+    say("\n")?
+    line
+}
+
+priv fn say(text: str) -> () needs { std.sys.Stdio } fails { boodle.error.Error } {
+    try { std.sys.Stdio.write_out(text)? } catch { err => fail boodle.error.from_io(err) }
+}
+
+priv fn stty(flag: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("stty")
+    std.sys.arg(mut cmd, flag)
+    try {
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn open_in_browser(url: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, url)
+    try {
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn report_error(err: boodle.error.Error) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${boodle.error.user_message(err)}")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        run()?
+        0
+    } catch {
+        err => report_error(err)
+    }
+}
+
+priv fn run() -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { boodle.error.Error } {
+    let args = std.os.args()
+    if args.is_empty() {
+        fail boodle.error.Error.Usage("the TUI is not part of this spike yet — use `auth`, `status`, `courses`, or `logout`")
+    }
+    let command = args[0]
+    if command == "-h" || command == "--help" || command == "help" {
+        say("${USAGE}\n")?
+        return
+    }
+    if command == "-V" || command == "--version" || command == "version" {
+        say("boodle 0.1.0\n")?
+        return
+    }
+    if command == "auth" {
+        run_auth(args)?
+        return
+    }
+    if command == "status" {
+        run_status(args)?
+        return
+    }
+    if command == "courses" {
+        run_courses(args)?
+        return
+    }
+    if command == "fetch" {
+        run_fetch(args)?
+        return
+    }
+    if command == "logout" {
+        run_logout(args)?
+        return
+    }
+    fail boodle.error.Error.Usage("unknown command '$command' (run `boodle --help` for usage)")
+}
+
+priv fn run_auth(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { boodle.error.Error } {
+    let url_arg: Option<str> = .None
+    let use_password = false
+    let no_browser = false
+
+    for i in 1..args.len() {
+        let arg = args[i]
+        if arg == "--password" {
+            use_password = true
+        } else if arg == "--no-browser" {
+            no_browser = true
+        } else if arg == "-h" || arg == "--help" {
+            say("${USAGE}\n")?
+            return
+        } else if arg.starts_with("-") {
+            fail boodle.error.Error.Usage("unknown flag for `auth`: $arg")
+        } else {
+            if url_arg is .Some(_) {
+                fail boodle.error.Error.Usage("unexpected extra argument: $arg")
+            }
+            url_arg = .Some(arg.clone())
+        }
+    }
+
+    let loaded = boodle.session.load() ?? .None
+    let existing_url: Option<str> = match loaded {
+        .Some(session) => .Some(session.base_url),
+        .None => .None
+    }
+
+    let reader = LineReader.new()
+    let raw_url = match url_arg {
+        .Some(url) => url,
+        .None => {
+            let prompt = match existing_url.clone() {
+                .Some(default_url) => "Moodle URL [$default_url]: ",
+                .None => "Moodle URL (e.g. skos.ii.uni.wroc.pl): "
+            }
+            let input = reader.prompt(prompt)?
+            if input.is_empty() {
+                match existing_url {
+                    .Some(url) => url,
+                    .None => fail boodle.error.Error.Usage("Moodle URL is required")
+                }
+            } else {
+                input
+            }
+        }
+    }
+
+    let base_url = boodle.moodle.normalize_base_url(raw_url)?
+
+    let parsed_token = if use_password {
+        let username = reader.prompt("Username: ")?
+        if username.is_empty() {
+            fail boodle.error.Error.Usage("username cannot be empty")
+        }
+        let password = reader.prompt_secret("Password (hidden): ")?
+        if password.is_empty() {
+            fail boodle.error.Error.Usage("password cannot be empty")
+        }
+        say("Requesting token from $base_url...\n")?
+        boodle.moodle.login_with_password(base_url, username, password)?
+    } else {
+        let passport = boodle.moodle.generate_passport()
+        let launch_url = boodle.moodle.build_sso_launch_url(base_url, passport)?
+        say("SSO launch URL:\n  $launch_url\n\n")?
+        if !no_browser {
+            if open_in_browser(launch_url) {
+                say("Opened launch URL in your browser.\n")?
+            } else {
+                say("Could not open browser automatically; open the URL above manually.\n")?
+            }
+        }
+        say("Complete sign-in in your browser, then copy the `moodlemobile://token=...` redirect URL\n")?
+        say("(from your browser's DevTools Network/Console or address bar) or a raw wstoken.\n\n")?
+        let raw_token = reader.prompt_secret("Paste moodlemobile://token=... URL or wstoken (hidden): ")?
+        boodle.moodle.parse_token_input(raw_token)?
+    }
+
+    say("Verifying token with $base_url...\n")?
+    let client = boodle.moodle.MoodleClient.new(base_url, parsed_token.wstoken)?
+    let info = client.get_site_info()?
+    let siteurl = info.siteurl.clone() ?? ""
+    let canonical_base = if siteurl.is_empty() {
+        client.base_url()
+    } else {
+        boodle.moodle.normalize_base_url(siteurl) ?? client.base_url()
+    }
+
+    let session = boodle.session.Session {
+        base_url: canonical_base,
+        wstoken: parsed_token.wstoken,
+        privatetoken: parsed_token.privatetoken,
+        user_id: info.userid,
+        username: info.username.clone(),
+        fullname: info.fullname.clone(),
+        site_name: info.sitename.clone(),
+        moodle_release: info.release.clone(),
+    }
+    boodle.session.save(session)?
+
+    say("\nSigned in successfully!\n")?
+    say("  Site:     ${session.site_name} (${session.base_url})\n")?
+    say("  User:     ${session.fullname} (${session.username})\n")?
+    if session.moodle_release is .Some(release) {
+        say("  Moodle:   $release\n")?
+    }
+    if boodle.paths.session_path() is .Some(path) {
+        say("  Session:  $path\n")?
+    }
+}
+
+priv fn run_status(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { boodle.error.Error } {
+    let verify = false
+    for i in 1..args.len() {
+        let arg = args[i]
+        if arg == "--verify" {
+            verify = true
+        } else if arg == "-h" || arg == "--help" {
+            say("${USAGE}\n")?
+            return
+        } else {
+            fail boodle.error.Error.Usage("unknown argument for `status`: $arg")
+        }
+    }
+
+    match boodle.session.load()? {
+        .Some(session) => {
+            say("Session:       signed in\n")?
+            say("Site:          ${session.site_name} (${session.base_url})\n")?
+            say("User:          ${session.fullname} (${session.username})\n")?
+            if session.moodle_release is .Some(release) {
+                say("Moodle:        $release\n")?
+            }
+            if verify {
+                let client = boodle.moodle.MoodleClient.new(session.base_url, session.wstoken)?
+                let info = client.get_site_info()?
+                say("Token check:   valid (${info.fullname})\n")?
+            }
+        }
+        .None => {
+            say("Session:       not signed in (run `boodle auth <url>`)\n")?
+        }
+    }
+
+    let download_dir = boodle.paths.default_download_dir() ?? "(unset)"
+    say("Download dir:  $download_dir\n")?
+    if boodle.paths.config_path() is .Some(path) {
+        say("Config file:   $path\n")?
+    }
+    if boodle.paths.session_path() is .Some(path) {
+        say("Session file:  $path\n")?
+    }
+}
+
+priv fn run_courses(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { boodle.error.Error } {
+    if args.len() > 1 {
+        fail boodle.error.Error.Usage("unexpected argument for `courses`: ${args[1]}")
+    }
+    let session = match boodle.session.load()? {
+        .Some(session) => session,
+        .None => fail boodle.error.Error.Usage("not signed in — run `boodle auth <moodle-url>`")
+    }
+    let client = boodle.moodle.MoodleClient.new(session.base_url, session.wstoken)?
+    let courses = client.get_user_courses(session.user_id)?
+    for course in courses {
+        let mark = if course.is_favourite { "*" } else { " " }
+        say("$mark ${course.id}  ${course.shortname}  ${course.fullname}\n")?
+    }
+}
+
+priv fn run_fetch(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { boodle.error.Error } {
+    if args.len() != 2 {
+        fail boodle.error.Error.Usage("usage: boodle fetch <URL>")
+    }
+    let session = match boodle.session.load()? {
+        .Some(session) => session,
+        .None => fail boodle.error.Error.Usage("not signed in — run `boodle auth <moodle-url>`")
+    }
+    let client = boodle.moodle.MoodleClient.new(session.base_url, session.wstoken)?
+    let text = client.fetch_authenticated_text(args[1])?
+    say(text)?
+}
+
+priv fn run_logout(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { boodle.error.Error } {
+    if args.len() > 1 {
+        fail boodle.error.Error.Usage("unexpected argument for `logout`: ${args[1]}")
+    }
+    if boodle.session.remove()? {
+        say("Removed saved Moodle session.\n")?
+    } else {
+        say("No saved Moodle session found.\n")?
+    }
+}
+
+test "line reader splits buffered and final lines" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("first\r\nsecond\nthird")
+        let reader = LineReader.new()
+        assert (reader.next_line() ?? .None) == .Some("first")
+        assert (reader.next_line() ?? .None) == .Some("second")
+        assert (reader.next_line() ?? .None) == .Some("third")
+        assert reader.next_line()? is .None
+    }
 }

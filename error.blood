@@ -1,0 +1,53 @@
+namespace boodle.error
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidUrl(str)
+    InvalidToken(str)
+    Http(str)
+    Api { errorcode: str, message: str }
+    Decode(str)
+    Io(str)
+    Usage(str)
+}
+
+pub fn from_io(err: std.sys.IoError) -> Error {
+    match err {
+        std.sys.IoError { path, .. } => .Io(path.clone())
+    }
+}
+
+pub fn from_bad(bad: std.json.Bad) -> Error {
+    .Decode(bad.format())
+}
+
+pub fn message(e: Error) -> str {
+    match e {
+        .InvalidUrl(msg) => "invalid Moodle URL: $msg"
+        .InvalidToken(msg) => "invalid token: $msg"
+        .Http(msg) => "network error: $msg"
+        .Api { errorcode, message: msg } => if errorcode.is_empty() {
+            "Moodle API error: $msg"
+        } else {
+            "Moodle API error ($errorcode): $msg"
+        }
+        .Decode(msg) => "unexpected Moodle response: $msg"
+        .Io(msg) => "I/O error: $msg"
+        .Usage(msg) => msg.clone()
+    }
+}
+
+pub fn is_invalid_token(e: Error) -> bool {
+    match e {
+        .Api { errorcode, .. } => errorcode == "invalidtoken" || errorcode == "tokenexpired"
+        _ => false
+    }
+}
+
+pub fn user_message(e: Error) -> str {
+    if is_invalid_token(e) {
+        "Session expired — run `boodle auth` to sign in again"
+    } else {
+        message(e)
+    }
+}

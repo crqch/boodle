@@ -1,0 +1,72 @@
+namespace boodle.session
+
+@derive(std.Json)
+pub struct Session {
+    pub base_url: str
+    pub wstoken: str
+    @std.Json(omit_empty: true)
+    pub privatetoken: Option<str>
+    pub user_id: u64
+    pub username: str
+    pub fullname: str
+    pub site_name: str
+    @std.Json(omit_empty: true)
+    pub moodle_release: Option<str>
+}
+
+pub fn load() -> Option<Session> needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let path = match boodle.paths.session_path() {
+        .Some(p) => p,
+        .None => return .None
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { err => fail boodle.error.from_io(err) }
+    if !exists {
+        return .None
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch { err => fail boodle.error.from_io(err) }
+    let session = try { std.json.decode_bytes<Session>(bytes.view_of())? } catch { bad => fail boodle.error.from_bad(bad) }
+    .Some(session)
+}
+
+pub fn save(session: Session) -> () needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let path = match boodle.paths.session_path() {
+        .Some(p) => p,
+        .None => fail boodle.error.Error.Io("set XDG_DATA_HOME or HOME")
+    }
+    let text = std.json.encode(session)
+    text.push("\n")
+    try { boodle.paths.write_atomic(path, text, true)? } catch { err => fail boodle.error.from_io(err) }
+}
+
+pub fn remove() -> bool needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let path = match boodle.paths.session_path() {
+        .Some(p) => p,
+        .None => return false
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { err => fail boodle.error.from_io(err) }
+    if !exists {
+        return false
+    }
+    try { std.sys.Fs.remove(path)? } catch { err => fail boodle.error.from_io(err) }
+    true
+}
+
+test "session round-trips through JSON with optional fields omitted" {
+    let s = Session {
+        base_url: "https://example.edu",
+        wstoken: "tok",
+        privatetoken: .None,
+        user_id: 42,
+        username: "ada",
+        fullname: "Ada Lovelace",
+        site_name: "Example Moodle",
+        moodle_release: .Some("4.5"),
+    }
+    let encoded = std.json.encode(s)
+    assert !encoded.contains("privatetoken")
+    assert encoded.contains("\"moodle_release\":\"4.5\"")
+    let decoded = std.json.decode<Session>(encoded)?
+    assert decoded.base_url == "https://example.edu"
+    assert decoded.privatetoken == .None
+    assert decoded.moodle_release == .Some("4.5")
+}
