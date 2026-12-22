@@ -1,0 +1,372 @@
+namespace boodle.fake
+
+pub struct DemoData {
+    pub site_name: str
+    pub courses: Vec<boodle.model.Course>
+    pub sections: Map<u64, Vec<boodle.model.Section>>
+    pub forum_discussions: Map<u64, Vec<boodle.model.ForumDiscussion>>
+    pub discussion_posts: Map<u64, Vec<boodle.model.ForumPost>>
+    pub assignments: Map<u64, boodle.model.AssignmentDetails>
+}
+
+priv fn demo_file(
+    filename: str,
+    filesize: u64,
+    fileurl: str,
+    mimetype: str,
+) -> boodle.model.ModuleFile {
+    boodle.model.ModuleFile {
+        filename: filename.clone(),
+        filepath: "/",
+        filesize,
+        fileurl: fileurl.clone(),
+        timemodified: .Some(1_760_600_500),
+        mimetype: .Some(mimetype.clone()),
+    }
+}
+
+priv fn demo_module(
+    id: u64,
+    name: str,
+    kind: boodle.model.ModuleKind,
+    description: str,
+    url: str,
+    contents: Vec<boodle.model.ModuleFile>,
+    page_content: Option<str>,
+) -> boodle.model.Module {
+    boodle.model.Module {
+        id,
+        instance: .Some(id),
+        name: name.clone(),
+        kind: kind.clone(),
+        description: .Some(description.clone()),
+        url: .Some(url.clone()),
+        contents: contents.clone(),
+        page_content: page_content.clone(),
+    }
+}
+
+pub fn demo_data() -> DemoData {
+    let courses: Vec<boodle.model.Course> = [
+        boodle.model.Course {
+            id: 101,
+            shortname: "AiSD-2026Z",
+            fullname: "Algorithms and Data Structures",
+            summary: "Divide and conquer, dynamic programming, graph algorithms, amortized analysis.",
+            is_favourite: true,
+            hidden: false,
+            progress: .Some(72.0),
+            format: .Some("weeks"),
+            startdate: .None,
+            enddate: .None,
+        },
+        boodle.model.Course {
+            id: 102,
+            shortname: "SO-2026Z",
+            fullname: "Operating Systems",
+            summary: "Processes, virtual memory, scheduling, filesystems, and POSIX concurrency.",
+            is_favourite: true,
+            hidden: false,
+            progress: .Some(55.0),
+            format: .None,
+            startdate: .None,
+            enddate: .None,
+        },
+        boodle.model.Course {
+            id: 103,
+            shortname: "PF-2025/26L",
+            fullname: "Functional Programming (25/26)",
+            summary: "OCaml, algebraic data types, type inference, monads, and laziness.",
+            is_favourite: false,
+            hidden: false,
+            progress: .Some(40.0),
+            format: .None,
+            startdate: .None,
+            enddate: .None,
+        },
+        boodle.model.Course {
+            id: 104,
+            shortname: "SK-2025/2026Z",
+            fullname: "Computer Networks 2025/2026",
+            summary: "TCP/IP, routing protocols, DNS, TLS, and socket programming.",
+            is_favourite: false,
+            hidden: false,
+            progress: .None,
+            format: .None,
+            startdate: .None,
+            enddate: .None,
+        },
+    ]
+
+    let sections: Map<u64, Vec<boodle.model.Section>> = Map.new()
+
+    let aisd_sections: Vec<boodle.model.Section> = [
+        boodle.model.Section {
+            id: 1010,
+            section_num: 0,
+            name: "General",
+            summary: "Course syllabus, grading rules, and announcements.",
+            modules: [
+                demo_module(
+                    10101,
+                    "Announcements",
+                    .Forum,
+                    "Official course announcements. Check before every lab session.",
+                    "https://skos.ii.uni.wroc.pl/mod/forum/view.php?id=10101",
+                    [],
+                    .Some("• [Dec 08] Lab 6 deadline extended to Sunday 23:59.\n• [Dec 01] Midterm grades have been published.\n• [Oct 05] Welcome to Algorithms & Data Structures!"),
+                ),
+                demo_module(
+                    10102,
+                    "Course Syllabus & Grading Rules",
+                    .Page,
+                    "",
+                    "https://skos.ii.uni.wroc.pl/mod/page/view.php?id=10102",
+                    [],
+                    .Some("Grading breakdown:\n\n  • 6 programming assignments: 60%\n  • Weekly problem sets: 15%\n  • Final written exam: 25%\n\nYou need at least 50% on both programming assignments and the final exam to pass.\n\nSee https://visualgo.net/en for visualizations."),
+                ),
+            ],
+        },
+        boodle.model.Section {
+            id: 1011,
+            section_num: 1,
+            name: "30 November - 6 December — Asymptotics & Divide and Conquer",
+            summary: "",
+            modules: [
+                demo_module(
+                    10111,
+                    "Lecture 1 — Master Theorem",
+                    .Resource,
+                    "Slides and notes for the first lecture.",
+                    "https://skos.ii.uni.wroc.pl/mod/resource/view.php?id=10111",
+                    [
+                        demo_file("lecture01_master_theorem.pdf", 1_245_000, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10111/lecture01_master_theorem.pdf", "application/pdf"),
+                    ],
+                    .None,
+                ),
+                demo_module(
+                    10112,
+                    "Problem Set 1",
+                    .Folder,
+                    "Tasks and starter code.",
+                    "https://skos.ii.uni.wroc.pl/mod/folder/view.php?id=10112",
+                    [
+                        demo_file("ps01_tasks.pdf", 312_000, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10112/ps01_tasks.pdf", "application/pdf"),
+                        demo_file("karatsuba.rs", 3_420, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10112/karatsuba.rs", "text/plain"),
+                        demo_file("recursion_tree.png", 84_000, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10112/recursion_tree.png", "image/png"),
+                    ],
+                    .None,
+                ),
+                demo_module(
+                    10113,
+                    "Visualgo — Data Structure Visualizations",
+                    .Url,
+                    "Interactive visualizations for sorting and trees.",
+                    "https://visualgo.net/en",
+                    [],
+                    .None,
+                ),
+            ],
+        },
+        boodle.model.Section {
+            id: 1012,
+            section_num: 2,
+            name: "7 December - 13 December — Dynamic Programming",
+            summary: "",
+            modules: [
+                demo_module(
+                    10121,
+                    "Lecture 2 — Dynamic Programming",
+                    .Resource,
+                    "Classic DP patterns: knapsack, LIS, interval scheduling.",
+                    "https://skos.ii.uni.wroc.pl/mod/resource/view.php?id=10121",
+                    [
+                        demo_file("lecture02_dp.pdf", 2_100_000, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10121/lecture02_dp.pdf", "application/pdf"),
+                    ],
+                    .None,
+                ),
+                demo_module(
+                    10122,
+                    "Lab 2 — Weighted Interval Scheduling",
+                    .Assign,
+                    "Implement an O(n log n) solver in C++ or Rust.",
+                    "https://skos.ii.uni.wroc.pl/mod/assign/view.php?id=10122",
+                    [],
+                    .None,
+                ),
+            ],
+        },
+    ]
+    sections.insert(101, aisd_sections)
+
+    let so_sections: Vec<boodle.model.Section> = [
+        boodle.model.Section {
+            id: 1020,
+            section_num: 0,
+            name: "General",
+            summary: "Course info and lab rules.",
+            modules: [
+                demo_module(
+                    10201,
+                    "Shell Lab Test Harness",
+                    .Folder,
+                    "Starter code and tests.",
+                    "https://skos.ii.uni.wroc.pl/mod/folder/view.php?id=10201",
+                    [
+                        demo_file("shell_starter.tar.gz", 64_512, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10212/shell_starter.tar.gz", "application/gzip"),
+                    ],
+                    .None,
+                ),
+            ],
+        },
+        boodle.model.Section {
+            id: 1021,
+            section_num: 1,
+            name: "Processes and Scheduling",
+            summary: "",
+            modules: [
+                demo_module(
+                    10211,
+                    "Lecture 3 — Processes",
+                    .Resource,
+                    "Process lifecycle, fork/exec, signals.",
+                    "https://skos.ii.uni.wroc.pl/mod/resource/view.php?id=10211",
+                    [
+                        demo_file("so_03_processes.pdf", 1_800_000, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10211/so_03_processes.pdf", "application/pdf"),
+                    ],
+                    .None,
+                ),
+                demo_module(
+                    10212,
+                    "Project — Mini POSIX Shell",
+                    .Assign,
+                    "Build a job-control shell supporting pipelines, redirection, Ctrl-C/Ctrl-Z, and fg/bg builtins.",
+                    "https://skos.ii.uni.wroc.pl/mod/assign/view.php?id=10212",
+                    [],
+                    .None,
+                ),
+            ],
+        },
+    ]
+    sections.insert(102, so_sections)
+
+    let pf_sections: Vec<boodle.model.Section> = [
+        boodle.model.Section {
+            id: 1031,
+            section_num: 1,
+            name: "Week 1 — OCaml Basics",
+            summary: "",
+            modules: [
+                demo_module(
+                    10311,
+                    "pf_01_ocaml.pdf",
+                    .Resource,
+                    "",
+                    "https://skos.ii.uni.wroc.pl/mod/resource/view.php?id=10311",
+                    [
+                        demo_file("pf_01_ocaml.pdf", 980_000, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10311/pf_01_ocaml.pdf", "application/pdf"),
+                    ],
+                    .None,
+                ),
+            ],
+        },
+    ]
+    sections.insert(103, pf_sections)
+
+    let forum_discussions: Map<u64, Vec<boodle.model.ForumDiscussion>> = Map.new()
+    forum_discussions.insert(10101, [
+        boodle.model.ForumDiscussion {
+            id: 9001,
+            subject: "Lab 6 deadline extended to Sunday 23:59",
+            author: "Prof. Jan Kowalski",
+            modified: 1_796_740_000,
+            num_replies: 1,
+            pinned: true,
+            message: "Due to the university server maintenance on Friday evening, Lab 6 submissions are extended to Sunday 23:59.",
+            attachments: [],
+        },
+        boodle.model.ForumDiscussion {
+            id: 9002,
+            subject: "Midterm grades published",
+            author: "Prof. Jan Kowalski",
+            modified: 1_796_120_000,
+            num_replies: 0,
+            pinned: false,
+            message: "Midterm results are now available in the gradebook.",
+            attachments: [],
+        },
+    ])
+
+    let discussion_posts: Map<u64, Vec<boodle.model.ForumPost>> = Map.new()
+    discussion_posts.insert(9001, [
+        boodle.model.ForumPost {
+            id: 9101,
+            subject: "Lab 6 deadline extended to Sunday 23:59",
+            author: "Prof. Jan Kowalski",
+            created: 1_796_740_000,
+            message: "Due to the university server maintenance on Friday evening, Lab 6 submissions are extended to Sunday 23:59.\n\nNo late penalty will be applied for weekend uploads.",
+            attachments: [],
+        },
+        boodle.model.ForumPost {
+            id: 9102,
+            subject: "Re: Lab 6 deadline extended to Sunday 23:59",
+            author: "Teaching Assistant",
+            created: 1_796_746_400,
+            message: "Extra office hours will also be held on Saturday 11:00–13:00 on Discord.",
+            attachments: [],
+        },
+    ])
+    discussion_posts.insert(9002, [
+        boodle.model.ForumPost {
+            id: 9103,
+            subject: "Midterm grades published",
+            author: "Prof. Jan Kowalski",
+            created: 1_796_120_000,
+            message: "Midterm results are now available in the gradebook. Review session is Thursday 14:00 in room 141.",
+            attachments: [],
+        },
+    ])
+
+    let assignments: Map<u64, boodle.model.AssignmentDetails> = Map.new()
+    assignments.insert(10122, boodle.model.AssignmentDetails {
+        id: 21,
+        cmid: 10122,
+        name: "Lab 2 — Weighted Interval Scheduling",
+        intro: "Implement an O(n log n) solver in C++ or Rust.\n\n• Read N intervals (start, end, weight) from stdin.\n• Output the maximum achievable total weight.\n• Submit a single source file before the deadline.",
+        due_date: .Some(1_798_000_000),
+        cutoff_date: .None,
+        submission_status: .Some("submitted"),
+        grading_status: .Some("graded"),
+        grade: .Some("10.0 / 10.0"),
+        intro_attachments: [
+            demo_file("lab02_spec.pdf", 245_000, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10122/lab02_spec.pdf", "application/pdf"),
+        ],
+        submission_files: [
+            demo_file("weighted_intervals.rs", 3_420, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10122/weighted_intervals.rs", "text/plain"),
+        ],
+    })
+    assignments.insert(10212, boodle.model.AssignmentDetails {
+        id: 33,
+        cmid: 10212,
+        name: "Project — Mini POSIX Shell",
+        intro: "Build a job-control shell supporting pipelines, redirection, Ctrl-C/Ctrl-Z, and fg/bg builtins.",
+        due_date: .Some(1_798_800_000),
+        cutoff_date: .None,
+        submission_status: .Some("new"),
+        grading_status: .Some("notgraded"),
+        grade: .None,
+        intro_attachments: [
+            demo_file("shell_starter.tar.gz", 64_512, "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10212/shell_starter.tar.gz", "application/gzip"),
+        ],
+        submission_files: [],
+    })
+
+    DemoData {
+        site_name: "SKOS Demo Moodle",
+        courses,
+        sections,
+        forum_discussions,
+        discussion_posts,
+        assignments,
+    }
+}

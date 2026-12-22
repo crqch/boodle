@@ -43,20 +43,6 @@ priv struct RawCourse {
     enddate: Option<i64>
 }
 
-@derive(std.Eq, std.Show)
-pub struct Course {
-    pub id: u64
-    pub shortname: str
-    pub fullname: str
-    pub summary: str
-    pub is_favourite: bool
-    pub hidden: bool
-    pub progress: Option<f64>
-    pub format: Option<str>
-    pub startdate: Option<i64>
-    pub enddate: Option<i64>
-}
-
 pub struct MoodleClient {
     pub base_url: str
     pub wstoken: str
@@ -403,7 +389,7 @@ pub fn MoodleClient.get_site_info(
 pub fn MoodleClient.get_user_courses(
     client: MoodleClient,
     user_id: u64,
-) -> Vec<Course> needs { std.sys.Process } fails { boodle.error.Error } {
+) -> Vec<boodle.model.Course> needs { std.sys.Process } fails { boodle.error.Error } {
     let uid = "${user_id}"
     let raw = client.call<Vec<RawCourse>>("core_enrol_get_users_courses", [("userid", uid)])?
     parse_courses(move raw)
@@ -490,8 +476,8 @@ priv fn decode_html_entities(input: str) -> str {
         .replace("&apos;", "'")
 }
 
-pub fn parse_courses(move raw: Vec<RawCourse>) -> Vec<Course> {
-    let courses: Vec<Course> = []
+pub fn parse_courses(move raw: Vec<RawCourse>) -> Vec<boodle.model.Course> {
+    let courses: Vec<boodle.model.Course> = []
     for c in move raw {
         let displayname = c.displayname ?? ""
         let fullname = if displayname.trim().is_empty() {
@@ -499,7 +485,7 @@ pub fn parse_courses(move raw: Vec<RawCourse>) -> Vec<Course> {
         } else {
             displayname
         }
-        courses.push(Course {
+        courses.push(boodle.model.Course {
             id: c.id,
             shortname: decode_html_entities(c.shortname ?? ""),
             fullname: decode_html_entities(fullname),

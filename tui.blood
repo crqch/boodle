@@ -1,0 +1,522 @@
+namespace boodle.tui
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Msg {
+    None
+    CourseClick(u64)
+    SectionClick(u64)
+    ModuleClick(u64)
+    ToggleHelp
+    CloseHelp
+}
+
+pub struct App {
+    pub site_label: str,
+    pub is_demo: bool,
+    pub courses: Vec<boodle.model.Course>,
+    pub sections: Map<u64, Vec<boodle.model.Section>>,
+    pub active_sections: Vec<boodle.model.Section>,
+    pub forum_discussions: Map<u64, Vec<boodle.model.ForumDiscussion>>,
+    pub discussion_posts: Map<u64, Vec<boodle.model.ForumPost>>,
+    pub assignments: Map<u64, boodle.model.AssignmentDetails>,
+    pub active_course_id: Option<u64>,
+    pub selected_course: u64,
+    pub selected_row: u64,
+    pub focus_content: bool,
+    pub show_hidden: bool,
+    pub collapsed_sections: Set<u64>,
+    pub show_help: bool,
+    pub status: str,
+    pub mode: ui.tokens.Theme,
+}
+
+pub fn App.from_demo() -> App {
+    let demo = boodle.fake.demo_data()
+    let app = App {
+        site_label: demo.site_name,
+        is_demo: true,
+        courses: demo.courses,
+        sections: demo.sections,
+        active_sections: [],
+        forum_discussions: demo.forum_discussions,
+        discussion_posts: demo.discussion_posts,
+        assignments: demo.assignments,
+        active_course_id: .None,
+        selected_course: 0,
+        selected_row: 0,
+        focus_content: false,
+        show_hidden: false,
+        collapsed_sections: Set.new(),
+        show_help: false,
+        status: "Demo mode — j/k move, Enter open, ? help, q quit",
+        mode: ui.tokens.Theme.Dark,
+    }
+    app.sync_selection()
+    app
+}
+
+pub fn App.from_live(site_label: str, courses: Vec<boodle.model.Course>) -> App {
+    let app = App {
+        site_label: site_label.clone(),
+        is_demo: false,
+        courses: courses.clone(),
+        sections: Map.new(),
+        active_sections: [],
+        forum_discussions: Map.new(),
+        discussion_posts: Map.new(),
+        assignments: Map.new(),
+        active_course_id: .None,
+        selected_course: 0,
+        selected_row: 0,
+        focus_content: false,
+        show_hidden: false,
+        collapsed_sections: Set.new(),
+        show_help: false,
+        status: "Loaded from Moodle",
+        mode: ui.tokens.Theme.Dark,
+    }
+    app.sync_selection()
+    app
+}
+
+pub fn App.visible_courses(app: App) -> Vec<boodle.model.Course> {
+    let out: Vec<boodle.model.Course> = []
+    for c in app.courses {
+        if app.show_hidden || !c.hidden {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+pub fn App.active_course(app: App) -> Option<boodle.model.Course> {
+    let visible = app.visible_courses()
+    if visible.len() == 0 {
+        return .None
+    }
+    let idx = if app.selected_course >= visible.len() { visible.len() - 1 } else { app.selected_course }
+    .Some(visible[idx].clone())
+}
+
+pub fn App.set_active_course(mut app: App, course_id: u64) -> () {
+    app.active_course_id = .Some(course_id)
+    app.active_sections = []
+    match app.sections.lookup(course_id) {
+        .Some(list) => app.active_sections = list.clone(),
+        .None => {}
+    }
+}
+
+pub fn App.select_course_index(mut app: App, idx: u64) -> () {
+    let visible = app.visible_courses()
+    if visible.len() == 0 {
+        app.selected_course = 0
+        app.selected_row = 0
+        return
+    }
+    let clamped = if idx >= visible.len() { visible.len() - 1 } else { idx }
+    app.selected_course = clamped
+    app.selected_row = 0
+    let id = visible[clamped].id
+    if app.active_course_id != .Some(id) {
+        app.set_active_course(id)
+    }
+}
+
+pub fn App.sync_selection(mut app: App) -> () {
+    let visible = app.visible_courses()
+    if visible.len() == 0 {
+        app.active_course_id = .None
+        app.active_sections = []
+        return
+    }
+    let clamped = if app.selected_course >= visible.len() { visible.len() - 1 } else { app.selected_course }
+    app.selected_course = clamped
+    let id = visible[clamped].id
+    if app.active_course_id != .Some(id) {
+        app.set_active_course(id)
+    }
+}
+
+pub fn App.outline_len(app: App) -> u64 {
+    let n: u64 = 0
+    for section in app.active_sections {
+        n += 1
+        if !app.collapsed_sections.contains(section.id) {
+            n += section.modules.len()
+        }
+    }
+    n
+}
+
+pub fn App.toggle_section(mut app: App, section_id: u64) -> () {
+    if app.collapsed_sections.contains(section_id) {
+        let _ = app.collapsed_sections.remove(section_id)
+    } else {
+        let _ = app.collapsed_sections.insert(section_id)
+    }
+}
+
+pub fn App.collapse_all(mut app: App) -> () {
+    for section in app.active_sections {
+        let _ = app.collapsed_sections.insert(section.id)
+    }
+}
+
+pub fn App.expand_all(mut app: App) -> () {
+    for section in app.active_sections {
+        let _ = app.collapsed_sections.remove(section.id)
+    }
+}
+
+pub fn App.toggle_help(mut app: App) -> () {
+    app.show_help = !app.show_help
+}
+
+priv fn draw_sidebar(mut app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let visible = app.visible_courses()
+    v.col_keyed("sidebar", width: .fixed(36), height: .Fill, background: th.base, padding: .x(1), gap: 0) { v =>
+        v.text("boodle", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        v.text("${app.site_label}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        v.divider(foreground: th.border, border: .Single)
+        let n = visible.len()
+        if n == 0 {
+            v.text("No courses", foreground: th.quiet.foreground)
+        }
+        let offset: u32 = if app.selected_course > 10 { (app.selected_course - 10).to_u32() } else { 0u32 }
+        v.scroll("courses", width: .Fill, height: .Fill, scrollbar: true, offset_y: offset) { v =>
+            for i in 0..n {
+                let c = visible[i]
+                let selected = i == app.selected_course
+                let bg = if selected { th.selected } else { th.base }
+                let fg = if selected { th.title.foreground } else { th.text.foreground }
+                let star = if c.is_favourite { "*" } else { " " }
+                let prog = match c.progress {
+                    .Some(p) => "  ${p.to_u64()}%",
+                    .None => ""
+                }
+                v.row_keyed("course-${c.id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1)) { v =>
+                    v.text("$star ${c.shortname}", foreground: fg, bold: selected, width: .Fill)
+                }
+                v.on_click(Msg.CourseClick(c.id))
+                v.text("   ${c.fullname}$prog", foreground: th.quiet.foreground, width: .Fill)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.text(if app.is_demo { "demo" } else { "live" }, foreground: th.accent.foreground, attributes: th.accent.attributes)
+    }
+}
+
+priv fn draw_content(mut app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col_keyed("content", width: .Fill, height: .Fill, background: th.base, padding: .x(1), gap: 0) { v =>
+        match app.active_course() {
+            .None => {
+                v.text("Select a course", foreground: th.quiet.foreground)
+            }
+            .Some(course) => {
+                let title = "${course.fullname}  (${course.shortname})"
+                v.text(title, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+                if course.summary.len() > 0 {
+                    v.text(course.summary, foreground: th.quiet.foreground, wrap: true)
+                }
+                v.divider(foreground: th.border, border: .Single)
+                if app.active_sections.len() == 0 {
+                    v.text("No sections loaded", foreground: th.quiet.foreground)
+                }
+                let offset: u32 = if app.selected_row > 12 { (app.selected_row - 12).to_u32() } else { 0u32 }
+                v.scroll("outline", width: .Fill, height: .Fill, scrollbar: true, offset_y: offset) { v =>
+                    let row_idx: u64 = 0
+                    for section in app.active_sections {
+                        let selected = row_idx == app.selected_row
+                        let bg = if selected && app.focus_content { th.selected } else { th.base }
+                        let fg = if selected && app.focus_content { th.title.foreground } else { th.title.foreground }
+                        let collapsed = app.collapsed_sections.contains(section.id)
+                        let arrow = if collapsed { "▸" } else { "▾" }
+                        let name = if section.name.trim().is_empty() { "Section ${section.section_num}" } else { section.name.clone() }
+                        v.row_keyed("sec-${section.id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1)) { v =>
+                            v.text("$arrow $name", foreground: fg, bold: true, width: .Fill)
+                            v.text("${section.modules.len()} items", foreground: th.quiet.foreground)
+                        }
+                        v.on_click(Msg.SectionClick(section.id))
+                        row_idx += 1
+                        if !collapsed {
+                            for module in section.modules {
+                                let mselected = row_idx == app.selected_row
+                                let mbg = if mselected && app.focus_content { th.selected } else { th.base }
+                                let mfg = if mselected && app.focus_content { th.title.foreground } else { th.text.foreground }
+                                let badge = module.badge()
+                                v.row_keyed("mod-${module.id}", width: .Fill, height: .fixed(1), background: mbg, padding: .x(1), gap: 1) { v =>
+                                    v.text("    ", width: .fixed(4))
+                                    v.text("[$badge]", foreground: th.accent.foreground, attributes: th.accent.attributes, width: .fixed(6))
+                                    v.text(module.name, foreground: mfg, width: .Fill)
+                                }
+                                v.on_click(Msg.ModuleClick(module.id))
+                                row_idx += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_help(mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.overlay("help", width: .fixed(64), height: .Hug, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: .all(1), anchor: .Center, trap_focus: true) { v =>
+        v.text("boodle — keybindings", foreground: th.title.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        let lines = [
+            "↑/↓ or k/j      move selection",
+            "Enter / Space   open / fold section",
+            "z / Z           collapse / expand all sections",
+            "Esc / h / ←     back to courses",
+            "H               toggle archived courses",
+            "?               toggle this help",
+            "q               quit",
+        ]
+        for line in lines {
+            v.text(line, foreground: th.text.foreground)
+        }
+        v.spacer(.Fill, .fixed(1))
+        v.text("Press Esc or ? to close", foreground: th.quiet.foreground)
+    }
+    v.on_backdrop_click(Msg.CloseHelp)
+}
+
+pub fn draw_app(mut app: App, mut v: tui.View<Msg>) {
+    let next = tui.Theme.from(app.mode, v.color_depth())
+    v.with_theme(next) { v =>
+    let th = v.theme()
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+        v.row(width: .Fill, height: .Fill) { v =>
+            draw_sidebar(mut app, mut v)
+            v.divider(axis: .Vertical, foreground: th.border, border: .Single)
+            draw_content(mut app, mut v)
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1), gap: 1) { v =>
+            v.text(app.status, foreground: th.text.foreground, width: .Fill)
+            v.text("? help  t theme  q quit", foreground: th.quiet.foreground)
+        }
+    }
+    if app.show_help {
+        draw_help(mut v)
+    }
+    }
+}
+
+pub fn on_msg(mut app: App, move msg: Msg) -> tui.Action {
+    match msg {
+        .None => tui.Action.None
+        .CourseClick(id) => {
+            let visible = app.visible_courses()
+            for i in 0..visible.len() {
+                if visible[i].id == id {
+                    app.select_course_index(i)
+                    app.focus_content = true
+                    break
+                }
+            }
+            tui.Action.Redraw
+        }
+        .SectionClick(id) => {
+            for i in 0..app.active_sections.len() {
+                if app.active_sections[i].id == id {
+                    app.selected_row = 0
+                    app.focus_content = true
+                    app.toggle_section(id)
+                    break
+                }
+            }
+            tui.Action.Redraw
+        }
+        .ModuleClick(_id) => {
+            app.focus_content = true
+            tui.Action.Redraw
+        }
+        .ToggleHelp => {
+            app.toggle_help()
+            tui.Action.Redraw
+        }
+        .CloseHelp => {
+            app.show_help = false
+            tui.Action.Redraw
+        }
+    }
+}
+
+priv fn selected_row_info(app: App) -> (Option<u64>, Option<u64>) {
+    let row: u64 = 0
+    for section in app.active_sections {
+        if row == app.selected_row {
+            return (.Some(section.id), .None)
+        }
+        row += 1
+        if !app.collapsed_sections.contains(section.id) {
+            for module in section.modules {
+                if row == app.selected_row {
+                    return (.Some(section.id), .Some(module.id))
+                }
+                row += 1
+            }
+        }
+    }
+    (.None, .None)
+}
+
+pub fn on_event(mut app: App, ev: terminal.Event, _rx: [u8]) -> tui.Action {
+    if ev is terminal.Event.Key { kind, .. } {
+        if kind == terminal.KEY_RELEASE {
+            return tui.Action.None
+        }
+    }
+    if tui.matches_chord(tui.chord('q', 0), ev) {
+        return tui.Action.Quit
+    }
+    if tui.matches_chord(tui.chord('?', 0), ev) {
+        app.toggle_help()
+        return tui.Action.Redraw
+    }
+    if app.show_help {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            app.show_help = false
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    if tui.matches_chord(tui.chord('t', 0), ev) {
+        app.mode = match app.mode {
+            .Dark => .Light,
+            .Light => .Dark
+        }
+        app.status = "Theme toggled"
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('H', 0), ev) {
+        app.show_hidden = !app.show_hidden
+        app.sync_selection()
+        return tui.Action.Redraw
+    }
+    let down = tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) || tui.matches_chord(tui.chord('j', 0), ev)
+    let up = tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) || tui.matches_chord(tui.chord('k', 0), ev)
+    let enter = tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) || tui.matches_chord(tui.chord(' ', 0), ev)
+    let back = tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('h', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev)
+
+    if !app.focus_content {
+        if down {
+            app.select_course_index(app.selected_course + 1)
+            return tui.Action.Redraw
+        }
+        if up {
+            if app.selected_course > 0 {
+                app.select_course_index(app.selected_course - 1)
+            }
+            return tui.Action.Redraw
+        }
+        if enter {
+            app.focus_content = true
+            app.selected_row = 0
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    let rows = app.outline_len()
+    if down {
+        if rows > 0 && app.selected_row + 1 < rows {
+            app.selected_row += 1
+        }
+        return tui.Action.Redraw
+    }
+    if up {
+        if app.selected_row > 0 {
+            app.selected_row -= 1
+        }
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('z', 0), ev) {
+        app.collapse_all()
+        app.selected_row = 0
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('Z', 0), ev) {
+        app.expand_all()
+        return tui.Action.Redraw
+    }
+    if enter {
+        let (section_id, module_id) = selected_row_info(app)
+        if module_id is .Some(mid) {
+            for section in app.active_sections {
+                for module in section.modules {
+                    if module.id == mid {
+                        app.status = "Opened ${module.name} — detail view coming next"
+                    }
+                }
+            }
+        } else if section_id is .Some(sid) {
+            app.toggle_section(sid)
+        }
+        return tui.Action.Redraw
+    }
+    if back {
+        app.focus_content = false
+        return tui.Action.Redraw
+    }
+    if ev is terminal.Event.Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP {
+            if app.selected_row > 0 { app.selected_row -= 1 }
+            return tui.Action.Redraw
+        }
+        if kind == terminal.MOUSE_SCROLL_DOWN {
+            if app.selected_row + 1 < app.outline_len() { app.selected_row += 1 }
+            return tui.Action.Redraw
+        }
+    }
+    tui.Action.None
+}
+
+pub fn run_app(mut app: App) -> i32 needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let caps = terminal.caps_from_env()
+    let config = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: true, tick_ms: 0u64, title: "boodle", init_cap: 512u64 }
+    let rt: tui.Runtime<Msg> = tui.Runtime.new<Msg>(80u16, 24u16, app.mode, caps, config.clone())
+    let wch = terminal.WakeChannel.open()
+    let rx_ch: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(64u64)
+    let rc = tui.run(mut rt, mut app, config, wch, rx_ch, draw_app, on_msg, on_event)
+    terminal.WakeChannel.close(move wch)
+    let _ = std.sync.Channel.into_vec(move rx_ch)
+    rc
+}
+
+test "demo tui draws courses and help overlay" {
+    let app = App.from_demo()
+    let ta: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100u16, 30u16)
+    let _ = ta.draw() { v => draw_app(mut app, mut v) }
+    assert ta.contains("Algorithms and Data Structures")
+    assert ta.contains("Operating Systems")
+    assert ta.contains("30 November - 6 December")
+    app.show_help = true
+    let _ = ta.draw() { v => draw_app(mut app, mut v) }
+    assert ta.contains("keybindings")
+}
+
+test "tui keys move selection, fold sections, and return to courses" {
+    let app = App.from_demo()
+    let empty: [u8] = []
+    let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+    let z = terminal.Event.Key { code: 'z', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut app, down, empty) is tui.Action.Redraw
+    assert app.selected_course == 1
+    assert on_event(mut app, enter, empty) is tui.Action.Redraw
+    assert app.focus_content
+    let before = app.outline_len()
+    assert before > 0
+    assert on_event(mut app, z, empty) is tui.Action.Redraw
+    assert app.outline_len() < before
+    assert on_event(mut app, esc, empty) is tui.Action.Redraw
+    assert !app.focus_content
+}

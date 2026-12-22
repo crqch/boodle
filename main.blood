@@ -4,6 +4,7 @@ const USAGE: str = """
 boodle — terminal client for Moodle (Blood spike)
 
 USAGE:
+    boodle [--fake]                     Launch the TUI (or offline demo)
     boodle auth [URL] [OPTIONS]         Sign in to a Moodle instance
     boodle status [--verify]            Show current session and config status
     boodle courses                      List your Moodle courses
@@ -113,21 +114,31 @@ priv fn report_error(err: boodle.error.Error) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    try {
-        run()?
-        0
-    } catch {
-        err => report_error(err)
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+        try {
+            run()?
+            0
+        } catch {
+            err => report_error(err)
+        }
     }
 }
 
-priv fn run() -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { boodle.error.Error } {
+priv fn run() -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { boodle.error.Error } {
     let args = std.os.args()
     if args.is_empty() {
-        fail boodle.error.Error.Usage("the TUI is not part of this spike yet — use `auth`, `status`, `courses`, or `logout`")
+        run_tui_live()?
+        return
     }
     let command = args[0]
+    if command == "--fake" {
+        if args.len() > 1 {
+            fail boodle.error.Error.Usage("unexpected argument after `--fake`: ${args[1]}")
+        }
+        run_tui_fake()
+        return
+    }
     if command == "-h" || command == "--help" || command == "help" {
         say("${USAGE}\n")?
         return
@@ -157,6 +168,22 @@ priv fn run() -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         return
     }
     fail boodle.error.Error.Usage("unknown command '$command' (run `boodle --help` for usage)")
+}
+
+priv fn run_tui_fake() -> () needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let app = boodle.tui.App.from_demo()
+    let _ = boodle.tui.run_app(mut app)
+}
+
+priv fn run_tui_live() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { boodle.error.Error } {
+    let session = match boodle.session.load()? {
+        .Some(session) => session,
+        .None => fail boodle.error.Error.Usage("not signed in — run `boodle auth <moodle-url>` or try `boodle --fake`")
+    }
+    let client = boodle.moodle.MoodleClient.new(session.base_url, session.wstoken)?
+    let courses = client.get_user_courses(session.user_id)?
+    let app = boodle.tui.App.from_live(session.site_name, courses)
+    let _ = boodle.tui.run_app(mut app)
 }
 
 priv fn run_auth(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { boodle.error.Error } {

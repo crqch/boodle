@@ -1,0 +1,170 @@
+namespace boodle.model
+
+@derive(std.Json, std.Show)
+pub struct Course {
+    pub id: u64
+    pub shortname: str
+    pub fullname: str
+    pub summary: str
+    pub is_favourite: bool
+    pub hidden: bool
+    pub progress: Option<f64>
+    pub format: Option<str>
+    pub startdate: Option<i64>
+    pub enddate: Option<i64>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModuleFile {
+    pub filename: str
+    pub filepath: str
+    pub filesize: u64
+    pub fileurl: str
+    pub timemodified: Option<i64>
+    pub mimetype: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub enum ModuleKind {
+    Resource
+    Folder
+    Url
+    Page
+    Label
+    Forum
+    Assign
+    Other(str)
+}
+
+pub fn ModuleKind.from_modname(name: str) -> ModuleKind {
+    if name == "resource" { .Resource }
+    else if name == "folder" { .Folder }
+    else if name == "url" { .Url }
+    else if name == "page" { .Page }
+    else if name == "label" { .Label }
+    else if name == "forum" { .Forum }
+    else if name == "assign" { .Assign }
+    else { .Other(name.clone()) }
+}
+
+pub fn ModuleKind.badge(kind: ModuleKind) -> str {
+    match kind {
+        .Resource => "FILE"
+        .Folder => "DIR"
+        .Url => "LINK"
+        .Page => "PAGE"
+        .Label => "NOTE"
+        .Forum => "NEWS"
+        .Assign => "TASK"
+        .Other(_) => "ITEM"
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Module {
+    pub id: u64
+    pub instance: Option<u64>
+    pub name: str
+    pub kind: ModuleKind
+    pub description: Option<str>
+    pub url: Option<str>
+    pub contents: Vec<ModuleFile>
+    pub page_content: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Section {
+    pub id: u64
+    pub section_num: u64
+    pub name: str
+    pub summary: str
+    pub modules: Vec<Module>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ForumDiscussion {
+    pub id: u64
+    pub subject: str
+    pub author: str
+    pub modified: i64
+    pub num_replies: u64
+    pub pinned: bool
+    pub message: str
+    pub attachments: Vec<ModuleFile>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ForumPost {
+    pub id: u64
+    pub subject: str
+    pub author: str
+    pub created: i64
+    pub message: str
+    pub attachments: Vec<ModuleFile>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AssignmentDetails {
+    pub id: u64
+    pub cmid: u64
+    pub name: str
+    pub intro: str
+    pub due_date: Option<i64>
+    pub cutoff_date: Option<i64>
+    pub submission_status: Option<str>
+    pub grading_status: Option<str>
+    pub grade: Option<str>
+    pub intro_attachments: Vec<ModuleFile>
+    pub submission_files: Vec<ModuleFile>
+}
+
+@derive(std.Eq, std.Show)
+pub struct TextLink {
+    pub label: str
+    pub url: str
+}
+
+pub fn Module.badge(m: Module) -> str {
+    if m.kind is .Resource {
+        if m.contents.len() > 0 {
+            let lower = std.text.lower(m.contents[0].filename)
+            if lower.ends_with(".pdf") { return "PDF" }
+            if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".webp") {
+                return "IMG"
+            }
+            if lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".7z") {
+                return "ZIP"
+            }
+            if lower.ends_with(".pptx") || lower.ends_with(".ppt") || lower.ends_with(".key") {
+                return "SLID"
+            }
+        }
+    }
+    m.kind.badge()
+}
+
+const KIB: f64 = 1024.0
+const MIB: f64 = KIB * 1024.0
+const GIB: f64 = MIB * 1024.0
+
+pub fn format_bytes(bytes: u64) -> str {
+    let value = bytes.to_f64()
+    if value >= GIB {
+        let s = ""
+        std.text.push_f64_trimmed(mut s, value / GIB, 1)
+        s.push(" GiB")
+        s
+    } else if value >= MIB {
+        let s = ""
+        std.text.push_f64_trimmed(mut s, value / MIB, 1)
+        s.push(" MiB")
+        s
+    } else if value >= KIB {
+        let s = ""
+        std.text.push_f64_trimmed(mut s, value / KIB, 0)
+        s.push(" KiB")
+        s
+    } else {
+        "$bytes B"
+    }
+}
