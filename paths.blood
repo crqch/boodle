@@ -46,6 +46,51 @@ pub fn default_download_dir_in(
     .None
 }
 
+pub fn data_dir_in(data_home: Option<str>, home: Option<str>) -> Option<str> {
+    match xdg_dir_from(data_home, home, ".local/share") {
+        .Some(dir) => .Some(std.path.join(dir, APP_NAME)),
+        .None => .None
+    }
+}
+
+pub fn state_path_in(data_home: Option<str>, home: Option<str>) -> Option<str> {
+    match data_dir_in(data_home, home) {
+        .Some(dir) => .Some(std.path.join(dir, "state.json")),
+        .None => .None
+    }
+}
+
+pub fn cache_path_in(cache_home: Option<str>, home: Option<str>) -> Option<str> {
+    match cache_dir_in(cache_home, home) {
+        .Some(dir) => .Some(std.path.join(dir, "cache.json")),
+        .None => .None
+    }
+}
+
+pub fn expand_tilde(raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" {
+        match std.sys.Env.var("HOME") {
+            .Some(home) if !home.is_empty() => return home
+            _ => {}
+        }
+    }
+    if raw.starts_with("~/") {
+        match std.sys.Env.var("HOME") {
+            .Some(home) if !home.is_empty() => return std.path.join(home, raw[2..].clone()),
+            _ => {}
+        }
+    }
+    raw.clone()
+}
+
+pub fn state_path() -> Option<str> needs { std.sys.Env } {
+    state_path_in(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+}
+
+pub fn cache_path() -> Option<str> needs { std.sys.Env } {
+    cache_path_in(std.sys.Env.var("XDG_CACHE_HOME"), std.sys.Env.var("HOME"))
+}
+
 pub fn config_path() -> Option<str> needs { std.sys.Env } {
     config_path_in(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
 }

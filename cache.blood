@@ -1,0 +1,105 @@
+namespace boodle.cache
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CachedSections {
+    pub course_id: u64,
+    pub sections: Vec<boodle.model.Section>
+}
+
+@derive(std.Json, std.Show)
+pub struct DiskCache {
+    pub base_url: str,
+    pub user_id: u64
+    @std.Json(default)
+    pub courses: Vec<boodle.model.Course>
+    @std.Json(default)
+    pub sections: Vec<CachedSections>
+    @std.Json(omit_empty: true)
+    pub updated_at: Option<u64>
+}
+
+pub fn empty(base_url: str, user_id: u64) -> DiskCache {
+    DiskCache {
+        base_url: base_url.clone(),
+        user_id,
+        courses: [],
+        sections: [],
+        updated_at: .None,
+    }
+}
+
+pub fn load(base_url: str, user_id: u64) -> DiskCache needs { std.sys.Env, std.sys.Fs } {
+    let path = match boodle.paths.cache_path() {
+        .Some(p) => p,
+        .None => return empty(base_url, user_id)
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return empty(base_url, user_id) }
+    let parsed = try { std.json.decode_bytes<DiskCache>(bytes.view_of())? } catch { std.json.Bad { .. } => return empty(base_url, user_id) }
+    if parsed.base_url == base_url && parsed.user_id == user_id {
+        parsed
+    } else {
+        empty(base_url, user_id)
+    }
+}
+
+pub fn save(cache: DiskCache) needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let dir = match boodle.paths.cache_dir() {
+        .Some(d) => d,
+        .None => fail boodle.error.Error.Io("set XDG_CACHE_HOME or HOME")
+    }
+    let path = std.path.join(dir, "cache.json")
+    let text = std.json.encode(cache)
+    try { boodle.paths.write_atomic(path, text, false)? } catch { err => fail boodle.error.from_io(err) }
+}
+
+pub fn sections_for(cache: DiskCache, course_id: u64) -> Vec<boodle.model.Section> {
+    for entry in cache.sections {
+        if entry.course_id == course_id {
+            return entry.sections.clone()
+        }
+    }
+    []
+}
+
+pub fn set_sections(mut cache: DiskCache, course_id: u64, sections: Vec<boodle.model.Section>) -> () needs { std.sys.Clock } {
+    let found = false
+    for i in 0..cache.sections.len() {
+        if cache.sections[i].course_id == course_id {
+            cache.sections[i].sections = sections.clone()
+            found = true
+        }
+    }
+    if !found {
+        cache.sections.push(CachedSections { course_id, sections: sections.clone() })
+    }
+    cache.updated_at = .Some((std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+}
+
+pub fn set_courses(mut cache: DiskCache, courses: Vec<boodle.model.Course>) -> () needs { std.sys.Clock } {
+    cache.courses = courses.clone()
+    cache.updated_at = .Some((std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+}
+
+test "cache isolates by user and site" {
+    provide { std.sys.Clock.Live } {
+    let cache = empty("https://skos.ii.uni.wroc.pl", 42)
+    set_courses(mut cache, [boodle.model.Course {
+        id: 1,
+        shortname: "AiSD",
+        fullname: "Algorithms",
+        summary: "",
+        is_favourite: true,
+        hidden: false,
+        progress: .None,
+        format: .None,
+        startdate: .None,
+        enddate: .None,
+    }])
+    assert cache.courses.len() == 1
+    assert sections_for(cache, 1).len() == 0
+    let encoded = std.json.encode(cache)
+    let decoded = std.json.decode<DiskCache>(encoded)?
+    assert decoded.base_url == "https://skos.ii.uni.wroc.pl"
+    assert decoded.courses[0].shortname == "AiSD"
+    }
+}

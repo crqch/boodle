@@ -1,0 +1,645 @@
+namespace boodle.tui
+
+priv fn draw_sidebar(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col_keyed("sidebar", width: .fixed(38), height: .Fill, background: th.base, padding: .x(1), gap: 0) { v =>
+        v.text("boodle", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        v.text(app.site_label, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        v.divider(foreground: th.border, border: .Single)
+        let search_bg = if app.filter_active { th.selected } else { th.base }
+        let search_text = if app.filter_active {
+            "/${app.filter_query}_"
+        } else if app.filter_query.len() > 0 {
+            "/${app.filter_query}"
+        } else {
+            "Press / to search"
+        }
+        v.row_keyed("search", width: .Fill, height: .fixed(1), background: search_bg, padding: .x(1)) { v =>
+            v.text(search_text, foreground: if app.filter_query.len() > 0 || app.filter_active { th.text.foreground } else { th.faint.foreground })
+        }
+        v.divider(foreground: th.border, border: .Single)
+        let offset: u32 = if app.selected_course > 10 { (app.selected_course - 10).to_u32() } else { 0u32 }
+        v.scroll("courses", width: .Fill, height: .Fill, scrollbar: true, offset_y: offset) { v =>
+            let groups = app.grouped_courses()
+            let course_idx: u64 = 0
+            for gi in 0..groups.len() {
+                let group = groups[gi]
+                let collapsed = app.is_year_collapsed(group.label.clone())
+                let arrow = if collapsed { "▸" } else { "▾" }
+                let label_color = if group.is_current { th.accent.foreground } else { th.quiet.foreground }
+                v.row_keyed("group-${gi}", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+                    v.text("$arrow ${group.label}", foreground: label_color, bold: group.is_current, width: .Fill)
+                    v.text("${group.courses.len()}", foreground: th.faint.foreground)
+                }
+                v.on_click(Msg.GroupClick(gi))
+                if !collapsed {
+                    for c in group.courses {
+                        let selected = course_idx == app.selected_course
+                        let bg = if selected { th.selected } else { th.base }
+                        let fg = if selected { th.title.foreground } else { th.text.foreground }
+                        let star = if c.is_favourite { "*" } else { " " }
+                        let prog = match c.progress {
+                            .Some(p) => "${p.to_u64()}%",
+                            .None => ""
+                        }
+                        v.row_keyed("course-${c.id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                            v.text("$star ${c.shortname}", foreground: fg, bold: selected, width: .Fill)
+                            v.text(prog, foreground: th.quiet.foreground)
+                        }
+                        v.on_click(Msg.CourseClick(c.id))
+                        v.row_keyed("course-sub-${c.id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(2)) { v =>
+                            v.text(c.fullname, foreground: th.quiet.foreground, width: .Fill)
+                        }
+                        v.on_click(Msg.CourseClick(c.id))
+                        course_idx += 1
+                    }
+                }
+            }
+            if groups.len() == 0 {
+                v.text("No courses match", foreground: th.quiet.foreground)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        let mode = if app.is_demo { "demo" } else { "live" }
+        v.row_keyed("mode", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+            v.text(mode, foreground: th.accent.foreground, attributes: th.accent.attributes)
+            v.spacer(.Fill, .fixed(1))
+            v.text("theme: ${boodle.appearance.display_name(app.current_theme_name())}", foreground: th.faint.foreground)
+        }
+    }
+}
+
+priv fn draw_outline(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    match app.active_course() {
+        .None => {
+            v.text("Select a course", foreground: th.quiet.foreground)
+        }
+        .Some(course) => {
+            let title = "${course.fullname}  (${course.shortname})"
+            v.row_keyed("course-head", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text(title, foreground: th.title.foreground, attributes: th.title.attributes, bold: true, width: .Fill)
+                match course.progress {
+                    .Some(p) => v.text("${p.to_u64()}%", foreground: th.quiet.foreground)
+                    .None => {}
+                }
+            }
+            if course.summary.len() > 0 {
+                v.text(course.summary, foreground: th.quiet.foreground, wrap: true)
+            }
+            v.divider(foreground: th.border, border: .Single)
+            let rows = app.outline_rows()
+            if rows.len() == 0 {
+                let msg = if app.has_live { "No sections loaded — press r to refresh" } else { "No sections" }
+                v.text(msg, foreground: th.quiet.foreground)
+                return
+            }
+            let offset: u32 = if app.selected_row > 12 { (app.selected_row - 12).to_u32() } else { 0u32 }
+            v.scroll("outline", width: .Fill, height: .Fill, scrollbar: true, offset_y: offset) { v =>
+                for i in 0..rows.len() {
+                    let selected = i == app.selected_row && app.focus_content
+                    match rows[i] {
+                        .Section { section_id, name, module_count, done_count, done, score, is_current, collapsed, .. } => {
+                            let bg = if selected { th.selected } else { th.base }
+                            let fg = if selected { th.title.foreground } else if is_current { th.accent.foreground } else { th.title.foreground }
+                            let arrow = if collapsed { "▸" } else { "▾" }
+                            let mark = if done { "[x]" } else { "[ ]" }
+                            let week = if is_current { " ●" } else { "" }
+                            let score_text = match score {
+                                .Some(s) => "  ★ ${s.format_short()}",
+                                .None => ""
+                            }
+                            v.row_keyed("sec-${section_id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                                v.text("$arrow $mark $name$week", foreground: fg, bold: true, width: .Fill)
+                                v.text("$done_count/$module_count$score_text", foreground: th.quiet.foreground)
+                            }
+                            v.on_click(Msg.SectionClick(section_id))
+                        }
+                        .Module { section_id, module, done, .. } => {
+                            let bg = if selected { th.selected } else { th.base }
+                            let fg = if selected { th.title.foreground } else { th.text.foreground }
+                            let mark = if done { "[x]" } else { "[ ]" }
+                            let badge = module.badge()
+                            let desc = match module.description {
+                                .Some(d) if d.len() > 0 => "  — ${d.lines()[0]}",
+                                _ => ""
+                            }
+                            v.row_keyed("mod-${module.id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                                v.text("    ", width: .fixed(4))
+                                v.text(mark, foreground: if done { th.ok.foreground } else { th.faint.foreground })
+                                v.text("[$badge]", foreground: th.accent.foreground, attributes: th.accent.attributes, width: .fixed(6))
+                                v.text("${module.name}$desc", foreground: fg, width: .Fill)
+                            }
+                            v.on_click(Msg.ModuleClick(module.id))
+                            let _ = section_id
+                        }
+                        .Local { section_id, entry, done, .. } => {
+                            let bg = if selected { th.selected } else { th.base }
+                            let fg = if selected { th.title.foreground } else { th.text.foreground }
+                            let mark = if done { "[x]" } else { "[ ]" }
+                            let pdf = match entry.pdf_path {
+                                .Some(_) => "  [PDF linked]",
+                                .None => ""
+                            }
+                            v.row_keyed("local-${entry.id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                                v.text("    ", width: .fixed(4))
+                                v.text(mark, foreground: if done { th.ok.foreground } else { th.faint.foreground })
+                                v.text("[LOCAL]", foreground: th.warn.foreground, attributes: th.warn.attributes, width: .fixed(7))
+                                v.text("${entry.name}$pdf", foreground: fg, width: .Fill)
+                            }
+                            v.on_click(Msg.LocalClick(entry.id))
+                            let _ = section_id
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_detail(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let module = match app.detail_module {
+        .Some(m) => m.clone(),
+        .None => return
+    }
+    let badge = module.badge()
+    v.row_keyed("detail-head", width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text("[$badge]", foreground: th.accent.foreground, attributes: th.accent.attributes)
+        v.text(module.name.clone(), foreground: th.title.foreground, bold: true, width: .Fill)
+    }
+    v.text("${app.detail_section_name}", foreground: th.quiet.foreground)
+    v.divider(foreground: th.border, border: .Single)
+    v.scroll("detail", width: .Fill, height: .Fill, scrollbar: true, offset_y: app.detail_scroll.to_u32()) { v =>
+        match module.description {
+            .Some(d) if d.len() > 0 => {
+                for line in d.split("\n") {
+                    v.text_untrusted(line, foreground: th.text.foreground, wrap: true)
+                }
+                v.spacer(.Fill, .fixed(1))
+            }
+            _ => {}
+        }
+        match module.page_content {
+            .Some(content) if content.len() > 0 => {
+                for line in content.split("\n") {
+                    v.text_untrusted(line, foreground: th.text.foreground, wrap: true)
+                }
+            }
+            _ => {}
+        }
+        match module.url {
+            .Some(url) if url.len() > 0 => {
+                v.spacer(.Fill, .fixed(1))
+                v.text("URL: $url", foreground: th.link.foreground, underline: true, wrap: true)
+            }
+            _ => {}
+        }
+        if module.contents.len() > 0 {
+            v.spacer(.Fill, .fixed(1))
+            v.text("Files (↑/↓ select, Enter/d open, o external, D all):", foreground: th.quiet.foreground)
+            for i in 0..module.contents.len() {
+                let file = module.contents[i]
+                let selected = i == app.detail_selected_file
+                let bg = if selected { th.selected } else { th.base }
+                let fg = if selected { th.title.foreground } else { th.text.foreground }
+                let size = boodle.model.format_bytes(file.filesize)
+                v.row_keyed("dfile-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                    v.text(file.filename.clone(), foreground: fg, width: .Fill)
+                    v.text(size, foreground: th.quiet.foreground)
+                }
+            }
+        }
+        if module.contents.len() == 0 && module.page_content is .None && module.description is .None && module.url is .None {
+            v.text("No content", foreground: th.quiet.foreground)
+        }
+    }
+}
+
+priv fn draw_preview(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row_keyed("preview-head", width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text(app.preview_title.clone(), foreground: th.title.foreground, bold: true, width: .Fill)
+        if app.preview_local_id != 0 {
+            v.text("local", foreground: th.warn.foreground, attributes: th.warn.attributes)
+        }
+    }
+    if app.preview_path.len() > 0 {
+        v.text(app.preview_path.clone(), foreground: th.quiet.foreground)
+    }
+    v.divider(foreground: th.border, border: .Single)
+    v.scroll("preview", width: .Fill, height: .Fill, scrollbar: true, offset_y: app.preview_scroll.to_u32()) { v =>
+        let lines = app.preview_content.split("\n")
+        for line in lines {
+            v.text_untrusted(line, foreground: th.text.foreground, wrap: true)
+        }
+    }
+}
+
+priv fn draw_forum_list(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let module = match app.forum_module {
+        .Some(m) => m.clone(),
+        .None => return
+    }
+    v.row_keyed("forum-head", width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text("[NEWS]", foreground: th.accent.foreground, attributes: th.accent.attributes)
+        v.text(module.name.clone(), foreground: th.title.foreground, bold: true, width: .Fill)
+    }
+    v.text("${app.forum_section_name}", foreground: th.quiet.foreground)
+    v.divider(foreground: th.border, border: .Single)
+    let discussions = app.forum_discussions.lookup(module.id) ?? []
+    if discussions.len() == 0 {
+        v.text("No discussions", foreground: th.quiet.foreground)
+        return
+    }
+    let offset: u32 = if app.forum_selected > 12 { (app.forum_selected - 12).to_u32() } else { 0u32 }
+    v.scroll("forum-list", width: .Fill, height: .Fill, scrollbar: true, offset_y: offset) { v =>
+        for i in 0..discussions.len() {
+            let d = discussions[i]
+            let selected = i == app.forum_selected
+            let bg = if selected { th.selected } else { th.base }
+            let fg = if selected { th.title.foreground } else { th.text.foreground }
+            let pin = if d.pinned { "★ " } else { "" }
+            let date = boodle.dates.format_unix_date(d.modified)
+            v.row_keyed("disc-${d.id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                v.text("$pin${d.subject}", foreground: fg, bold: selected, width: .Fill)
+                v.text(date, foreground: th.quiet.foreground)
+            }
+            v.on_click(Msg.ForumDiscussionClick(d.id))
+            v.row_keyed("disc-sub-${d.id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(2), gap: 1) { v =>
+                v.text("${d.author}  ·  ${d.num_replies} replies", foreground: th.quiet.foreground, width: .Fill)
+            }
+            v.on_click(Msg.ForumDiscussionClick(d.id))
+        }
+    }
+}
+
+priv fn draw_forum_thread(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let module = match app.forum_module {
+        .Some(m) => m.clone(),
+        .None => return
+    }
+    let discussions = app.forum_discussions.lookup(module.id) ?? []
+    let found: Option<boodle.model.ForumDiscussion> = .None
+    for d in discussions {
+        if d.id == app.thread_discussion_id {
+            found = .Some(d.clone())
+        }
+    }
+    let discussion = match found {
+        .Some(d) => d,
+        .None => return
+    }
+    v.text(discussion.subject.clone(), foreground: th.title.foreground, bold: true, wrap: true)
+    v.text("${discussion.author}  ·  ${boodle.dates.format_unix_datetime(discussion.modified)}", foreground: th.quiet.foreground)
+    v.divider(foreground: th.border, border: .Single)
+    v.scroll("thread", width: .Fill, height: .Fill, scrollbar: true, offset_y: app.thread_scroll.to_u32()) { v =>
+        for line in discussion.message.split("\n") {
+            v.text_untrusted(line, foreground: th.text.foreground, wrap: true)
+        }
+        let posts = app.discussion_posts.lookup(app.thread_discussion_id) ?? []
+        for p in posts {
+            v.spacer(.Fill, .fixed(1))
+            v.text("${p.author}  ·  ${boodle.dates.format_unix_datetime(p.created)}", foreground: th.accent.foreground, bold: true)
+            for line in p.message.split("\n") {
+                v.text_untrusted(line, foreground: th.text.foreground, wrap: true)
+            }
+        }
+        let attachments = app.forum_attachments()
+        if attachments.len() > 0 {
+            v.spacer(.Fill, .fixed(1))
+            v.text("Attachments ([ / ] select, Enter/d open, o external):", foreground: th.quiet.foreground)
+            for i in 0..attachments.len() {
+                let f = attachments[i]
+                let selected = i == app.thread_selected_attachment
+                let bg = if selected { th.selected } else { th.base }
+                let fg = if selected { th.title.foreground } else { th.text.foreground }
+                v.row_keyed("tatt-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                    v.text(f.filename.clone(), foreground: fg, width: .Fill)
+                    v.text(boodle.model.format_bytes(f.filesize), foreground: th.quiet.foreground)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_assignment(app: App, mut v: tui.View<Msg>) needs { std.sys.Clock } {
+    let th = v.theme()
+    let module = match app.assign_module {
+        .Some(m) => m.clone(),
+        .None => return
+    }
+    let details = app.assignments.lookup(module.id)
+    let name = match details {
+        .Some(d) => d.name.clone(),
+        .None => module.name.clone()
+    }
+    v.row_keyed("assign-head", width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text("[TASK]", foreground: th.accent.foreground, attributes: th.accent.attributes)
+        v.text(name, foreground: th.title.foreground, bold: true, width: .Fill)
+    }
+    v.text("${app.assign_section_name}", foreground: th.quiet.foreground)
+    match details {
+        .Some(d) => {
+            let due = match d.due_date {
+                .Some(ts) => "Due: ${boodle.dates.format_unix_datetime(ts)} (${boodle.dates.format_relative_due(ts)})",
+                .None => "No due date"
+            }
+            let status = match d.submission_status {
+                .Some(s) => "  ·  submission: $s",
+                .None => ""
+            }
+            let grading = match d.grading_status {
+                .Some(s) => "  ·  grading: $s",
+                .None => ""
+            }
+            let grade = match d.grade {
+                .Some(g) => "  ·  grade: $g",
+                .None => ""
+            }
+            v.text("$due$status$grading$grade", foreground: th.warn.foreground, wrap: true)
+        }
+        .None => {}
+    }
+    v.divider(foreground: th.border, border: .Single)
+    v.scroll("assign", width: .Fill, height: .Fill, scrollbar: true, offset_y: app.assign_scroll.to_u32()) { v =>
+        let intro = match details {
+            .Some(d) => d.intro.clone(),
+            .None => module.description.clone() ?? ""
+        }
+        for line in intro.split("\n") {
+            v.text_untrusted(line, foreground: th.text.foreground, wrap: true)
+        }
+        let files = app.assignment_files()
+        if files.len() > 0 {
+            v.spacer(.Fill, .fixed(1))
+            v.text("Files (↑/↓ select, Enter/d open, o external, D all):", foreground: th.quiet.foreground)
+            for i in 0..files.len() {
+                let f = files[i]
+                let selected = i == app.assign_selected_file
+                let bg = if selected { th.selected } else { th.base }
+                let fg = if selected { th.title.foreground } else { th.text.foreground }
+                v.row_keyed("afile-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                    v.text(f.filename.clone(), foreground: fg, width: .Fill)
+                    v.text(boodle.model.format_bytes(f.filesize), foreground: th.quiet.foreground)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_help(mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.overlay("help", width: .fixed(74), height: .Hug, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: .all(1), anchor: .Center, trap_focus: true) { v =>
+        v.text("boodle — keybindings", foreground: th.title.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        let lines = [
+            "↑/↓ or k/j        move selection / scroll",
+            "Enter / Space     open item / fold section",
+            "← / h / Esc       back (or to courses sidebar)",
+            "z / Z             collapse / expand all sections",
+            "/                 search courses (Enter keep, Esc clear)",
+            "H                 show archived courses",
+            "r                 refresh courses and sections",
+            "u                 upcoming assignment deadlines",
+            "t                 settings (themes, download directory)",
+            "x                 mark item / week done",
+            "m                 set weekly marks (earned/max)",
+            "a                 attach local file to week",
+            "g                 open links (1–9 picker)",
+            "d / D             download file / all files",
+            "o                 open externally via xdg-open",
+            "c / p / P         compile .typ/.tex, open/link PDF",
+            "v                 preview local text file",
+            "Delete            unlink local file",
+            "?                 this help",
+            "q                 quit",
+        ]
+        for line in lines {
+            v.text(line, foreground: th.text.foreground)
+        }
+        v.spacer(.Fill, .fixed(1))
+        v.text("Esc or ? to close", foreground: th.quiet.foreground)
+    }
+    v.on_backdrop_click(Msg.CloseHelp)
+}
+
+priv fn draw_theme_picker(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let choices = boodle.appearance.choices()
+    v.overlay("theme-picker", width: .fixed(46), height: .Hug, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: .all(1), anchor: .Center, trap_focus: true) { v =>
+        v.text("Choose a theme", foreground: th.title.foreground, bold: true)
+        v.text("Live preview — Enter saves, Esc closes", foreground: th.quiet.foreground)
+        v.divider(foreground: th.border, border: .Single)
+        for i in 0..choices.len() {
+            let selected = i == app.theme_picker_selected
+            let bg = if selected { th.selected } else { th.overlay }
+            let fg = if selected { th.title.foreground } else { th.text.foreground }
+            let mark = if selected { "●" } else { " " }
+            v.row_keyed("theme-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                v.text(mark, foreground: th.accent.foreground)
+                v.text(boodle.appearance.display_name(choices[i].clone()), foreground: fg, bold: selected)
+            }
+            v.on_click(Msg.ThemePick(i))
+        }
+    }
+    v.on_backdrop_click(Msg.SettingsClose)
+}
+
+priv fn draw_settings(app: App, mut v: tui.View<Msg>) needs { std.sys.Env } {
+    let th = v.theme()
+    v.overlay("settings", width: .fixed(74), height: .Hug, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: .all(1), anchor: .Center, trap_focus: true) { v =>
+        v.text("Settings", foreground: th.title.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        let labels = ["Default theme", "This course theme", "Download directory"]
+        for i in 0..3 {
+            let selected = i == app.settings_selected
+            let bg = if selected { th.selected } else { th.overlay }
+            let fg = if selected { th.title.foreground } else { th.text.foreground }
+            let value = if i == 0 {
+                boodle.appearance.display_name(app.config.theme)
+            } else if i == 1 {
+                match app.active_course_id {
+                    .Some(cid) => {
+                        let found: Option<str> = .None
+                        for entry in app.config.course_themes {
+                            if entry.course_id == cid {
+                                found = .Some(entry.theme.clone())
+                            }
+                        }
+                        match found {
+                            .Some(t) => boodle.appearance.display_name(t),
+                            .None => "Inherit"
+                        }
+                    }
+                    .None => "No course selected"
+                }
+            } else {
+                boodle.config.display_download_dir(app.config)
+            }
+            v.row_keyed("setting-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                v.text("${labels[i]}", foreground: th.quiet.foreground, width: .fixed(22))
+                v.text(value, foreground: fg, width: .Fill)
+            }
+            v.on_click(Msg.SettingsClick(i))
+        }
+        v.spacer(.Fill, .fixed(1))
+        if app.settings_editing {
+            v.text("Path: ${app.settings_input}_", foreground: th.accent.foreground, wrap: true)
+            v.text("Enter save   Ctrl+U clear   Esc cancel", foreground: th.quiet.foreground)
+        } else if app.settings_status.len() > 0 {
+            v.text(app.settings_status, foreground: th.accent.foreground)
+        }
+        v.text("↑↓ select   ←→ cycle theme   Enter edit/cycle   Esc close", foreground: th.quiet.foreground)
+    }
+    v.on_backdrop_click(Msg.SettingsClose)
+}
+
+priv fn draw_links(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.overlay("links", width: .fixed(78), height: .Hug, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: .all(1), anchor: .Center, trap_focus: true) { v =>
+        v.text("Links", foreground: th.title.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        for i in 0..app.links.len() {
+            let link = app.links[i]
+            let selected = i == app.links_selected
+            let bg = if selected { th.selected } else { th.overlay }
+            let fg = if selected { th.title.foreground } else { th.text.foreground }
+            let num = i + 1
+            v.row_keyed("link-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                v.text("${num}.", foreground: th.accent.foreground, width: .fixed(3))
+                v.text(link.label.clone(), foreground: fg, width: .Fill)
+            }
+            v.row_keyed("link-url-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(2)) { v =>
+                v.text(link.url.clone(), foreground: th.link.foreground, width: .Fill)
+            }
+            v.on_click(Msg.LinkClick(i))
+        }
+        v.text("↑↓ select   Enter/1–9 open   Esc close", foreground: th.quiet.foreground)
+    }
+    v.on_backdrop_click(Msg.LinksClose)
+}
+
+priv fn draw_deadlines(app: App, mut v: tui.View<Msg>) needs { std.sys.Env, std.sys.Clock } {
+    let th = v.theme()
+    v.overlay("deadlines", width: .fixed(86), height: .percent(80), background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: .all(1), anchor: .Center, trap_focus: true) { v =>
+        v.text("Upcoming deadlines", foreground: th.title.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        if app.deadlines_items.len() == 0 {
+            v.text("No upcoming deadlines", foreground: th.quiet.foreground)
+        }
+        let offset: u32 = if app.deadlines_selected > 12 { (app.deadlines_selected - 12).to_u32() } else { 0u32 }
+        v.scroll("deadlines", width: .Fill, height: .Fill, scrollbar: true, offset_y: offset) { v =>
+            for i in 0..app.deadlines_items.len() {
+                let item = app.deadlines_items[i]
+                let selected = i == app.deadlines_selected
+                let bg = if selected { th.selected } else { th.overlay }
+                let fg = if selected { th.title.foreground } else { th.text.foreground }
+                let due = boodle.dates.format_unix_datetime(item.due_date)
+                let rel = boodle.dates.format_relative_due(item.due_date)
+                let grade = match item.details.grade {
+                    .Some(g) => "  ·  $g",
+                    .None => ""
+                }
+                let status = match item.details.submission_status {
+                    .Some(s) => "  ·  $s",
+                    .None => ""
+                }
+                v.row_keyed("deadline-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
+                    v.text("[${item.course_shortname}]", foreground: th.accent.foreground, width: .fixed(14))
+                    v.text(item.name.clone(), foreground: fg, width: .Fill)
+                    v.text("$due ($rel)$status$grade", foreground: th.quiet.foreground)
+                }
+                v.on_click(Msg.DeadlineClick(i))
+            }
+        }
+        v.text("↑↓ select   Enter open assignment   Esc close", foreground: th.quiet.foreground)
+    }
+    v.on_backdrop_click(Msg.DeadlinesClose)
+}
+
+priv fn draw_local_modal(app: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let title = if app.modal_kind is .AttachFile {
+        "Attach local file"
+    } else if app.modal_kind is .SetMarks {
+        "Set weekly marks"
+    } else {
+        "Link companion PDF"
+    }
+    v.overlay("local-modal", width: .fixed(76), height: .Hug, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: .all(1), anchor: .Center, trap_focus: true) { v =>
+        v.text(title, foreground: th.title.foreground, bold: true)
+        if app.modal_section_name.len() > 0 {
+            v.text(app.modal_section_name.clone(), foreground: th.quiet.foreground)
+        }
+        if app.modal_entry_name.len() > 0 {
+            v.text(app.modal_entry_name.clone(), foreground: th.quiet.foreground)
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.text("> ${app.modal_input}_", foreground: th.accent.foreground, wrap: true)
+        v.spacer(.Fill, .fixed(1))
+        v.text(app.modal_hint.clone(), foreground: th.quiet.foreground, wrap: true)
+        v.text("Enter save   Ctrl+U clear   Esc cancel", foreground: th.faint.foreground)
+    }
+    v.on_backdrop_click(Msg.ModalClose)
+}
+
+pub fn draw_app(mut app: App, mut v: tui.View<Msg>) needs { std.sys.Env, std.sys.Clock } {
+    let next = boodle.appearance.theme_for(app.current_theme_name(), ui.tokens.Theme.Dark, v.color_depth())
+    v.with_theme(next) { v =>
+        let th = v.theme()
+        v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+            v.row(width: .Fill, height: .Fill) { v =>
+                draw_sidebar(app, mut v)
+                v.divider(axis: .Vertical, foreground: th.border, border: .Single)
+                v.col_keyed("content", width: .Fill, height: .Fill, background: th.base, padding: .x(1), gap: 0) { v =>
+                    match app.view {
+                        .Outline => draw_outline(app, mut v),
+                        .Detail => draw_detail(app, mut v),
+                        .TextPreview => draw_preview(app, mut v),
+                        .ForumList => draw_forum_list(app, mut v),
+                        .ForumThread => draw_forum_thread(app, mut v),
+                        .Assignment => draw_assignment(app, mut v),
+                    }
+                }
+            }
+            v.divider(foreground: th.border, border: .Single)
+            let hints = if app.view is .Outline {
+                if app.focus_content { "↑↓ j/k  Enter open  Space fold  x done  m marks  a attach  g links  d/D download  Esc back" }
+                else { "↑↓ j/k  Enter open  / search  H archived  r refresh  u deadlines  t settings  ? help  q quit" }
+            } else if app.view is .Detail || app.view is .Assignment {
+                "↑↓ j/k  Enter open  d/D download  o external  g links  x done  Esc back"
+            } else if app.view is .TextPreview {
+                "↑↓ j/k scroll  c compile  p/P pdf  o external  Delete unlink  Esc back"
+            } else if app.view is .ForumList {
+                "↑↓ j/k  Enter open thread  r reload  g links  x done  Esc back"
+            } else {
+                "↑↓ j/k scroll  [ ] attachments  Enter/d/o open  g links  Esc back"
+            }
+            v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1), gap: 1) { v =>
+                v.text(app.status.clone(), foreground: th.text.foreground, width: .Fill)
+                v.text(hints, foreground: th.quiet.foreground)
+            }
+        }
+        if app.show_help {
+            draw_help(mut v)
+        }
+        if app.show_theme_picker {
+            draw_theme_picker(app, mut v)
+        }
+        if app.show_settings {
+            draw_settings(app, mut v)
+        }
+        if app.show_links {
+            draw_links(app, mut v)
+        }
+        if app.show_deadlines {
+            draw_deadlines(app, mut v)
+        }
+        if app.modal_active {
+            draw_local_modal(app, mut v)
+        }
+    }
+}

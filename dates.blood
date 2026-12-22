@@ -1,0 +1,665 @@
+namespace boodle.dates
+
+const SECONDS_PER_DAY: i64 = 86_400
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub struct CivilDate {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub enum Semester {
+    Unspecified
+    Winter
+    Summer
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct AcademicTerm {
+    pub start_year: i32,
+    pub semester: Semester
+}
+
+pub fn CivilDate.from_unix_secs(secs: i64) -> CivilDate {
+    let days = if secs >= 0 { secs / SECONDS_PER_DAY } else { (secs - SECONDS_PER_DAY + 1) / SECONDS_PER_DAY }
+    civil_from_days(days)
+}
+
+pub fn CivilDate.to_days(d: CivilDate) -> i64 {
+    days_from_civil(d.year, d.month, d.day)
+}
+
+pub fn CivilDate.today_utc() -> CivilDate needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let secs = ns / 1_000_000_000
+    CivilDate.from_unix_secs(secs)
+}
+
+pub fn AcademicTerm.from_date(date: CivilDate) -> AcademicTerm {
+    if date.month >= 9 {
+        AcademicTerm { start_year: date.year, semester: .Winter }
+    } else if date.month == 1 {
+        AcademicTerm { start_year: date.year - 1, semester: .Winter }
+    } else {
+        AcademicTerm { start_year: date.year - 1, semester: .Summer }
+    }
+}
+
+pub fn AcademicTerm.label(t: AcademicTerm) -> str {
+    let yr = "${t.start_year}/${t.start_year + 1}"
+    match t.semester {
+        .Winter => "${yr} Winter"
+        .Summer => "${yr} Summer"
+        .Unspecified => yr
+    }
+}
+
+pub fn detect_course_term(
+    fullname: str,
+    shortname: str,
+    startdate: Option<i64>,
+    enddate: Option<i64>,
+    today: CivilDate,
+) -> Option<AcademicTerm> {
+    let combined = "${fullname} ${shortname}"
+    let meta_term: Option<AcademicTerm> = match startdate {
+        .Some(ts) if ts > 0 => .Some(AcademicTerm.from_date(CivilDate.from_unix_secs(ts))),
+        _ => match enddate {
+            .Some(ts) if ts > 0 => .Some(AcademicTerm.from_date(CivilDate.from_unix_secs(ts))),
+            _ => .None
+        }
+    }
+    let lower = std.text.lower(combined)
+    let name_semester = detect_semester_hint(lower)
+    match parse_start_year_from_text(combined, name_semester, meta_term, today) {
+        .Some(start_year) => {
+            let semester = match name_semester {
+                .Some(s) => s,
+                .None => match meta_term {
+                    .Some(t) if t.start_year == start_year => t.semester,
+                    _ => Semester.Unspecified
+                }
+            }
+            .Some(AcademicTerm { start_year, semester })
+        }
+        .None => meta_term
+    }
+}
+
+priv fn detect_semester_hint(lower: str) -> Option<Semester> {
+    let is_summer = lower.contains("letni") || lower.contains("spring") || lower.contains("summer") || has_semester_tag(lower, 'l')
+    let is_winter = lower.contains("zimow") || lower.contains("winter") || lower.contains("autumn") || lower.contains("fall") || has_semester_tag(lower, 'z')
+    if is_winter && !is_summer {
+        .Some(.Winter)
+    } else if is_summer && !is_winter {
+        .Some(.Summer)
+    } else {
+        .None
+    }
+}
+
+priv fn has_semester_tag(lower: str, tag: u8) -> bool {
+    let bytes = lower.len()
+    for i in 0..bytes {
+        if lower.byte(i) != tag {
+            continue
+        }
+        let after_ok = i + 1 == bytes || !std.text.is_ascii_alpha(lower.byte(i + 1))
+        if after_ok && i >= 2 && std.text.is_ascii_digit(lower.byte(i - 1)) && std.text.is_ascii_digit(lower.byte(i - 2)) {
+            return true
+        }
+        if after_ok && i >= 3 && lower.byte(i - 1) == '-' && std.text.is_ascii_digit(lower.byte(i - 2)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for ch in text.chars() {
+        let sep = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ',' || ch == ';' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == 8211u32 || ch == 8212u32
+        if sep {
+            if cur.len() > 0 {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_scalar(mut cur, ch)
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur)
+    }
+    out
+}
+
+priv fn parse_digits(s: str) -> Option<u64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn parse_start_year_from_text(
+    text: str,
+    name_semester: Option<Semester>,
+    meta_term: Option<AcademicTerm>,
+    today: CivilDate,
+) -> Option<i32> {
+    let tokens = tokenize(text)
+    for token in tokens {
+        match parse_year_pair_token(token) {
+            .Some(y) => return .Some(y),
+            .None => {}
+        }
+    }
+    match extract_single_four_digit_year(text) {
+        .Some(year) => {
+            if name_semester is .Some(.Summer) {
+                return .Some(year - 1)
+            }
+            if name_semester is .Some(.Winter) {
+                return .Some(year)
+            }
+            match meta_term {
+                .Some(meta) if meta.start_year == year || meta.start_year + 1 == year => return .Some(meta.start_year),
+                _ => {}
+            }
+            let current = AcademicTerm.from_date(today)
+            if year == current.start_year {
+                return .Some(current.start_year)
+            }
+            if year == current.start_year + 1 && today.month <= 8 {
+                return .Some(current.start_year)
+            }
+            .Some(year)
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_year_pair_token(token: str) -> Option<i32> {
+    let trimmed = token.trim_matches("()[],;:.- ").clone()
+    let sep = if trimmed.contains("/") {
+        "/"
+    } else if trimmed.contains("-") {
+        "-"
+    } else {
+        return .None
+    }
+    let parts = trimmed.split(sep)
+    if parts.len() != 2 {
+        return .None
+    }
+    let first = parts[0]
+    let second = parts[1]
+    if first.len() == 4 && second.len() == 4 {
+        match (parse_digits(first), parse_digits(second)) {
+            (.Some(y1), .Some(y2)) => {
+                if y1 >= 2000 && y1 <= 2099 && y2 == y1 + 1 {
+                    return .Some(y1.to_i32())
+                }
+            }
+            _ => {}
+        }
+    } else if first.len() == 4 && second.len() == 2 {
+        match (parse_digits(first), parse_digits(second)) {
+            (.Some(y1), .Some(y2)) => {
+                if y1 >= 2000 && y1 <= 2099 && y2 == (y1 + 1) % 100 {
+                    return .Some(y1.to_i32())
+                }
+            }
+            _ => {}
+        }
+    } else if first.len() == 2 && second.len() == 2 {
+        match (parse_digits(first), parse_digits(second)) {
+            (.Some(y1), .Some(y2)) => {
+                if y1 >= 10 && y1 <= 99 && y2 == (y1 + 1) % 100 {
+                    return .Some((2000 + y1).to_i32())
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn extract_single_four_digit_year(text: str) -> Option<i32> {
+    let n = text.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let all_digits = true
+        for k in 0..4 {
+            if !std.text.is_ascii_digit(text.byte(i + k)) {
+                all_digits = false
+            }
+        }
+        if all_digits {
+            let before_ok = i == 0 || !std.text.is_ascii_digit(text.byte(i - 1))
+            let after_ok = i + 4 == n || !std.text.is_ascii_digit(text.byte(i + 4))
+            if before_ok && after_ok {
+                match parse_digits(text[i..i + 4]) {
+                    .Some(y) if y >= 2005 && y <= 2099 => return .Some(y.to_i32()),
+                    _ => {}
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn push_2(mut s: str, n: u64) {
+    if n < 10 {
+        s.push("0")
+    }
+    std.text.push_u64(mut s, n)
+}
+
+pub fn format_unix_date(secs: i64) -> str {
+    if secs <= 0 {
+        return "—"
+    }
+    let d = CivilDate.from_unix_secs(secs)
+    let out = ""
+    std.text.push_u64(mut out, d.year.to_u64())
+    out.push("-")
+    push_2(mut out, d.month.to_u64())
+    out.push("-")
+    push_2(mut out, d.day.to_u64())
+    out
+}
+
+pub fn format_unix_datetime(secs: i64) -> str {
+    if secs <= 0 {
+        return "—"
+    }
+    let d = CivilDate.from_unix_secs(secs)
+    let rem = secs - (secs / SECONDS_PER_DAY) * SECONDS_PER_DAY
+    let hour = (rem / 3600).to_u64()
+    let minute = ((rem % 3600) / 60).to_u64()
+    let out = ""
+    std.text.push_u64(mut out, d.year.to_u64())
+    out.push("-")
+    push_2(mut out, d.month.to_u64())
+    out.push("-")
+    push_2(mut out, d.day.to_u64())
+    out.push(" ")
+    push_2(mut out, hour)
+    out.push(":")
+    push_2(mut out, minute)
+    out.push(" UTC")
+    out
+}
+
+pub fn format_relative_due(due_secs: i64) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    format_relative_delta(due_secs - now)
+}
+
+pub fn format_relative_delta(delta: i64) -> str {
+    let abs = if delta >= 0 { delta } else { -delta }
+    let days = abs / 86_400
+    let hours = (abs % 86_400) / 3600
+    let mins = (abs % 3600) / 60
+    let span = ""
+    if days > 0 {
+        std.text.push_u64(mut span, days.to_u64())
+        span.push("d")
+        if hours > 0 {
+            span.push(" ")
+            std.text.push_u64(mut span, hours.to_u64())
+            span.push("h")
+        }
+    } else if hours > 0 {
+        std.text.push_u64(mut span, hours.to_u64())
+        span.push("h ")
+        std.text.push_u64(mut span, mins.to_u64())
+        span.push("m")
+    } else {
+        std.text.push_u64(mut span, mins.to_u64())
+        span.push("m")
+    }
+    if delta >= 0 {
+        "in $span"
+    } else {
+        "$span ago"
+    }
+}
+
+pub fn is_current_week_section(
+    course_format: Option<str>,
+    course_startdate: Option<i64>,
+    section_num: u64,
+    section_name: str,
+    today: CivilDate,
+) -> bool {
+    let is_weeks = match course_format {
+        .Some(f) => f == "weeks",
+        .None => false
+    }
+    if is_weeks && section_num >= 1 {
+        match course_startdate {
+            .Some(start_ts) if start_ts > 0 => {
+                let start_day = CivilDate.from_unix_secs(start_ts).to_days()
+                let week_start = start_day + (section_num - 1).to_i64() * 7
+                let week_end = week_start + 6
+                let today_day = today.to_days()
+                if today_day >= week_start && today_day <= week_end {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    match parse_section_date_range(section_name, today.year) {
+        .Some(range) => {
+            let today_day = today.to_days()
+            today_day >= range.0 && today_day <= range.1
+        }
+        .None => false
+    }
+}
+
+pub fn parse_section_date_range(name: str, default_year: i32) -> Option<(i64, i64)> {
+    let dates = extract_dates(name, default_year)
+    if dates.len() == 0 {
+        return .None
+    }
+    if dates.len() == 1 {
+        let start = dates[0].to_days()
+        return .Some((start, start + 6))
+    }
+    let first = dates[0]
+    let second = dates[1]
+    let start = first.to_days()
+    let end = second.to_days()
+    if end < start {
+        .Some((start, second.to_days()))
+    } else {
+        .Some((start, end))
+    }
+}
+
+priv fn extract_dates(text: str, default_year: i32) -> Vec<CivilDate> {
+    let found: Vec<CivilDate> = []
+    let tokens = tokenize(text)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        match parse_iso_date(token) {
+            .Some(date) => {
+                found.push(date)
+                i += 1
+                continue
+            }
+            .None => {}
+        }
+        if token.contains("-") && !token.starts_with("-") {
+            let parts = token.split("-")
+            if parts.len() == 2 {
+                let a = parse_numeric_date(parts[0], default_year)
+                let b = parse_numeric_date(parts[1], default_year)
+                if a is .Some(da) && b is .Some(db) {
+                    found.push(da)
+                    found.push(db)
+                    i += 1
+                    continue
+                }
+            }
+        }
+        match parse_numeric_date(token, default_year) {
+            .Some(date) => {
+                found.push(date)
+                i += 1
+                continue
+            }
+            .None => {}
+        }
+        match parse_day(token) {
+            .Some(day) => {
+                if i + 1 < tokens.len() {
+                    match parse_month_name(tokens[i + 1]) {
+                        .Some(month) => {
+                            let year = default_year
+                            let advance: u64 = 2
+                            if i + 2 < tokens.len() {
+                                match parse_year(tokens[i + 2]) {
+                                    .Some(y) => {
+                                        year = y
+                                        advance = 3
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            if is_valid_date(year, month, day) {
+                                found.push(CivilDate { year, month, day })
+                                i += advance
+                                continue
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        match parse_month_name(token) {
+            .Some(month) => {
+                if i + 1 < tokens.len() {
+                    match parse_day(tokens[i + 1]) {
+                        .Some(day) => {
+                            let year = default_year
+                            let advance: u64 = 2
+                            if i + 2 < tokens.len() {
+                                match parse_year(tokens[i + 2]) {
+                                    .Some(y) => {
+                                        year = y
+                                        advance = 3
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            if is_valid_date(year, month, day) {
+                                found.push(CivilDate { year, month, day })
+                                i += advance
+                                continue
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn parse_iso_date(token: str) -> Option<CivilDate> {
+    let trimmed = trim_trailing_dot(token)
+    let parts = trimmed.split("-")
+    if parts.len() != 3 {
+        return .None
+    }
+    match (parse_digits(parts[0]), parse_digits(parts[1]), parse_digits(parts[2])) {
+        (.Some(y), .Some(m), .Some(d)) => {
+            if y >= 1970 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+                let date = CivilDate { year: y.to_i32(), month: m.to_u8(), day: d.to_u8() }
+                if is_valid_date(date.year, date.month, date.day) {
+                    return .Some(date)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn trim_trailing_dot(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '.' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn parse_numeric_date(token: str, default_year: i32) -> Option<CivilDate> {
+    let trimmed = trim_trailing_dot(token)
+    let sep = if trimmed.contains(".") {
+        "."
+    } else if trimmed.contains("/") {
+        "/"
+    } else {
+        return .None
+    }
+    let parts = trimmed.split(sep)
+    if parts.len() == 2 {
+        match (parse_digits(parts[0]), parse_digits(parts[1])) {
+            (.Some(d), .Some(m)) => {
+                if m >= 1 && m <= 12 && d >= 1 && d <= 31 && is_valid_date(default_year, m.to_u8(), d.to_u8()) {
+                    return .Some(CivilDate { year: default_year, month: m.to_u8(), day: d.to_u8() })
+                }
+            }
+            _ => {}
+        }
+    } else if parts.len() == 3 {
+        match (parse_digits(parts[0]), parse_digits(parts[1]), parse_year(parts[2])) {
+            (.Some(d), .Some(m), .Some(y)) => {
+                if m >= 1 && m <= 12 && d >= 1 && d <= 31 && is_valid_date(y, m.to_u8(), d.to_u8()) {
+                    return .Some(CivilDate { year: y, month: m.to_u8(), day: d.to_u8() })
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn parse_day(token: str) -> Option<u8> {
+    let cleaned = trim_trailing_dot(token)
+    match parse_digits(cleaned) {
+        .Some(day) if day >= 1 && day <= 31 => .Some(day.to_u8()),
+        _ => .None
+    }
+}
+
+priv fn parse_year(token: str) -> Option<i32> {
+    let cleaned = trim_trailing_dot(token)
+    if cleaned.len() != 4 {
+        return .None
+    }
+    match parse_digits(cleaned) {
+        .Some(y) if y >= 1970 && y <= 2100 => .Some(y.to_i32()),
+        _ => .None
+    }
+}
+
+priv fn parse_month_name(token: str) -> Option<u8> {
+    let lower = std.text.lower(trim_trailing_dot(token))
+    if lower == "jan" || lower == "january" || lower == "sty" || lower == "styczeń" || lower == "styczen" || lower == "stycznia" { .Some(1) }
+    else if lower == "feb" || lower == "february" || lower == "lut" || lower == "luty" || lower == "lutego" { .Some(2) }
+    else if lower == "mar" || lower == "march" || lower == "marzec" || lower == "marca" { .Some(3) }
+    else if lower == "apr" || lower == "april" || lower == "kwi" || lower == "kwiecień" || lower == "kwiecien" || lower == "kwietnia" { .Some(4) }
+    else if lower == "may" || lower == "maj" || lower == "maja" { .Some(5) }
+    else if lower == "jun" || lower == "june" || lower == "cze" || lower == "czerwiec" || lower == "czerwca" { .Some(6) }
+    else if lower == "jul" || lower == "july" || lower == "lip" || lower == "lipiec" || lower == "lipca" { .Some(7) }
+    else if lower == "aug" || lower == "august" || lower == "sie" || lower == "sierpień" || lower == "sierpien" || lower == "sierpnia" { .Some(8) }
+    else if lower == "sep" || lower == "sept" || lower == "september" || lower == "wrz" || lower == "wrzesień" || lower == "wrzesien" || lower == "września" || lower == "wrzesnia" { .Some(9) }
+    else if lower == "oct" || lower == "october" || lower == "paź" || lower == "paz" || lower == "październik" || lower == "pazdziernik" || lower == "października" || lower == "pazdziernika" { .Some(10) }
+    else if lower == "nov" || lower == "november" || lower == "lis" || lower == "listopad" || lower == "listopada" { .Some(11) }
+    else if lower == "dec" || lower == "december" || lower == "gru" || lower == "grudzień" || lower == "grudzien" || lower == "grudnia" { .Some(12) }
+    else { .None }
+}
+
+priv fn is_valid_date(year: i32, month: u8, day: u8) -> bool {
+    if month < 1 || month > 12 || day == 0 {
+        return false
+    }
+    let max_day: u8 = if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        31
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        if leap { 29 } else { 28 }
+    } else {
+        return false
+    }
+    day <= max_day
+}
+
+priv fn civil_from_days(z_in: i64) -> CivilDate {
+    let z = z_in + 719_468
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097
+    let doe = (z - era * 146_097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = y + (if m <= 2 { 1i64 } else { 0i64 })
+    CivilDate {
+        year: year.to_i32(),
+        month: m.to_u8(),
+        day: d.to_u8()
+    }
+}
+
+priv fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = year.to_i64() - (if month <= 2 { 1i64 } else { 0i64 })
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = (y - era * 400).to_u64()
+    let m = month.to_u64()
+    let d = day.to_u64()
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe.to_i64() - 719_468
+}
+
+test "civil date roundtrips and formats" {
+    let d = CivilDate { year: 2026, month: 12, day: 10 }
+    assert CivilDate.from_unix_secs(d.to_days() * SECONDS_PER_DAY) == d
+    let ts = d.to_days() * SECONDS_PER_DAY + 14 * 3600 + 30 * 60
+    assert format_unix_date(ts) == "2026-12-10"
+    assert format_unix_datetime(ts) == "2026-12-10 14:30 UTC"
+    assert format_relative_delta(3 * 86_400 + 2 * 3600) == "in 3d 2h"
+    assert format_relative_delta(-3600 - 15 * 60) == "1h 15m ago"
+}
+
+test "detects academic terms from name and metadata" {
+    let today = CivilDate { year: 2026, month: 12, day: 10 }
+    let oct_2025 = CivilDate { year: 2025, month: 10, day: 1 }.to_days() * SECONDS_PER_DAY
+    let feb_2026 = CivilDate { year: 2026, month: 2, day: 20 }.to_days() * SECONDS_PER_DAY
+    assert detect_course_term("Algorytmy 2025/2026", "AiSD", .Some(oct_2025), .None, today) == .Some(AcademicTerm { start_year: 2025, semester: .Winter })
+    assert detect_course_term("Systemy Operacyjne 2025/26", "SO", .Some(feb_2026), .None, today) == .Some(AcademicTerm { start_year: 2025, semester: .Summer })
+    assert detect_course_term("Programowanie Funkcyjne (25/26)", "PF", .None, .None, today) == .Some(AcademicTerm { start_year: 2025, semester: .Unspecified })
+    assert detect_course_term("Bazy Danych 2026 letni", "BD", .None, .None, today) == .Some(AcademicTerm { start_year: 2025, semester: .Summer })
+    assert detect_course_term("Sieci Komputerowe", "SK-2026Z", .None, .None, today) == .Some(AcademicTerm { start_year: 2026, semester: .Winter })
+}
+
+test "detects current week from section dates and weekly format" {
+    let today = CivilDate { year: 2026, month: 12, day: 10 }
+    assert is_current_week_section(.None, .None, 1, "7 grudnia - 13 grudnia", today)
+    assert is_current_week_section(.None, .None, 1, "7 December - 13 December", today)
+    assert !is_current_week_section(.None, .None, 1, "30 listopada - 6 grudnia", today)
+    assert is_current_week_section(.None, .None, 2, "Wykład 9 (07.12 - 13.12)", today)
+    assert is_current_week_section(.None, .None, 2, "Week 10 — 2026-12-07", today)
+    let start_ts = CivilDate { year: 2026, month: 12, day: 7 }.to_days() * SECONDS_PER_DAY
+    assert is_current_week_section(.Some("weeks"), .Some(start_ts), 1, "Week 1", today)
+    assert !is_current_week_section(.Some("weeks"), .Some(start_ts), 2, "Week 2", today)
+}

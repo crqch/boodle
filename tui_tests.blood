@@ -1,0 +1,108 @@
+namespace boodle.tui
+
+priv fn key_ev(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn demo_app() -> App needs { std.sys.Clock } {
+    let config = boodle.config.default_config()
+    config.theme_configured = true
+    let state = boodle.state.default_state()
+    App.from_demo(config, state)
+}
+
+test "demo tui draws courses, sections, and help overlay" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let app = demo_app()
+        let ta: tui.TestApp<Msg> = tui.TestApp.new<Msg>(110u16, 34u16)
+        let _ = ta.draw() { v => draw_app(mut app, mut v) }
+        assert ta.contains("Algorithms and Data Structures")
+        assert ta.contains("Operating Systems")
+        assert ta.contains("30 November - 6 December")
+        app.show_help = true
+        let _ = ta.draw() { v => draw_app(mut app, mut v) }
+        assert ta.contains("keybindings")
+    }
+}
+
+test "tui keys move selection, fold sections, and return to courses" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let app = demo_app()
+        let empty: [u8] = []
+        assert on_event(mut app, key_ev(terminal.KEY_DOWN, 0), empty) is tui.Action.Redraw
+        assert app.selected_course == 1
+        assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
+        assert app.focus_content
+        let before = app.outline_len()
+        assert before > 0
+        assert on_event(mut app, key_ev('z', 0), empty) is tui.Action.Redraw
+        assert app.outline_len() < before
+        assert on_event(mut app, key_ev('Z', 0), empty) is tui.Action.Redraw
+        assert app.outline_len() == before
+        assert on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty) is tui.Action.Redraw
+        assert !app.focus_content
+    }
+}
+
+test "tui opens page module detail and returns to outline" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let app = demo_app()
+        let empty: [u8] = []
+        let _ = on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty)
+        let _ = on_event(mut app, key_ev('j', 0), empty)
+        let _ = on_event(mut app, key_ev('j', 0), empty)
+        assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
+        assert app.view is .Detail
+        let ta: tui.TestApp<Msg> = tui.TestApp.new<Msg>(110u16, 34u16)
+        let _ = ta.draw() { v => draw_app(mut app, mut v) }
+        assert ta.contains("Grading breakdown")
+        let _ = on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty)
+        assert app.view is .Outline
+    }
+}
+
+test "tui search filters courses and escape clears" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let app = demo_app()
+        let empty: [u8] = []
+        let _ = on_event(mut app, key_ev('/', 0), empty)
+        assert app.filter_active
+        for ch in "operating".chars() {
+            let _ = on_event(mut app, key_ev(ch, 0), empty)
+        }
+        let visible = app.visible_courses()
+        assert visible.len() == 1
+        assert visible[0].id == 102
+        assert app.active_course_id == .Some(102)
+        let _ = on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty)
+        assert !app.filter_active
+        assert app.filter_query == ""
+        assert app.visible_courses().len() == 4
+    }
+}
+
+test "tui opens forum thread and assignment views in demo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let app = demo_app()
+        let empty: [u8] = []
+        let _ = on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty)
+        let _ = on_event(mut app, key_ev('j', 0), empty)
+        assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
+        assert app.view is .ForumList
+        assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
+        assert app.view is .ForumThread
+        let ta: tui.TestApp<Msg> = tui.TestApp.new<Msg>(110u16, 34u16)
+        let _ = ta.draw() { v => draw_app(mut app, mut v) }
+        assert ta.contains("Lab 6 deadline extended")
+        let _ = on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty)
+        let _ = on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty)
+        assert app.view is .Outline
+        for _i in 0..8u64 {
+            let _ = on_event(mut app, key_ev('j', 0), empty)
+        }
+        assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
+        assert app.view is .Assignment
+        let _ = ta.draw() { v => draw_app(mut app, mut v) }
+        assert ta.contains("Lab 2 — Weighted Interval Scheduling")
+    }
+}

@@ -10,6 +10,7 @@ USAGE:
     boodle courses                      List your Moodle courses
     boodle fetch <URL>                  Fetch an authenticated Moodle URL to stdout
     boodle logout                       Remove saved Moodle session
+    boodle config download-dir [PATH]   Show or set the download directory
     boodle --help | --version
 
 AUTH OPTIONS:
@@ -167,22 +168,29 @@ priv fn run() -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         run_logout(args)?
         return
     }
+    if command == "config" {
+        run_config(args)?
+        return
+    }
     fail boodle.error.Error.Usage("unknown command '$command' (run `boodle --help` for usage)")
 }
 
-priv fn run_tui_fake() -> () needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
-    let app = boodle.tui.App.from_demo()
+priv fn run_tui_fake() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let config = boodle.config.load() ?? boodle.config.default_config()
+    let state = boodle.state.load() ?? boodle.state.default_state()
+    let app = boodle.tui.App.from_demo(config, state)
     let _ = boodle.tui.run_app(mut app)
 }
 
-priv fn run_tui_live() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { boodle.error.Error } {
+priv fn run_tui_live() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { boodle.error.Error } {
     let session = match boodle.session.load()? {
         .Some(session) => session,
         .None => fail boodle.error.Error.Usage("not signed in — run `boodle auth <moodle-url>` or try `boodle --fake`")
     }
-    let client = boodle.moodle.MoodleClient.new(session.base_url, session.wstoken)?
-    let courses = client.get_user_courses(session.user_id)?
-    let app = boodle.tui.App.from_live(session.site_name, courses)
+    let config = boodle.config.load() ?? boodle.config.default_config()
+    let state = boodle.state.load() ?? boodle.state.default_state()
+    let app = boodle.tui.App.from_live(session, config, state)
+    app.refresh_courses()
     let _ = boodle.tui.run_app(mut app)
 }
 
@@ -369,6 +377,27 @@ priv fn run_fetch(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.
     let client = boodle.moodle.MoodleClient.new(session.base_url, session.wstoken)?
     let text = client.fetch_authenticated_text(args[1])?
     say(text)?
+}
+
+priv fn run_config(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { boodle.error.Error } {
+    if args.len() < 2 || args[1] != "download-dir" {
+        fail boodle.error.Error.Usage("usage: boodle config download-dir [PATH | --reset]")
+    }
+    let config = boodle.config.load() ?? boodle.config.default_config()
+    if args.len() == 2 {
+        say("${boodle.config.display_download_dir(config)}\n")?
+        return
+    }
+    if args.len() > 3 {
+        fail boodle.error.Error.Usage("usage: boodle config download-dir [PATH | --reset]")
+    }
+    if args[2] == "--reset" {
+        config.download_dir = .None
+    } else {
+        config.download_dir = .Some(args[2].clone())
+    }
+    boodle.config.save(config)?
+    say("Set download directory to ${boodle.config.display_download_dir(config)}\n")?
 }
 
 priv fn run_logout(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { boodle.error.Error } {

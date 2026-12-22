@@ -1,6 +1,6 @@
 # boodle
 
-A Blood-language spike of [Noodle](../noodle)'s Moodle client and authentication layer.
+A Blood-language port of [Noodle](../noodle), a terminal client for Moodle.
 
 The network layer shells out to `curl` (system OpenSSL/GnuTLS) instead of using Blood's
 pre-alpha, unaudited `pkg/tls`. Request URLs and form bodies (which carry passwords and
@@ -9,21 +9,37 @@ The saved session is written atomically with mode `0600`.
 
 ## Status
 
-Ported from Noodle's `moodle.rs`, `session.rs`, `paths.rs`, and the auth/status CLI:
+Ported from Noodle's `moodle.rs`, `session.rs`, `paths.rs`, `config.rs`, `state.rs`,
+`cache.rs`, `dates.rs`, `appearance.rs`, `downloads.rs`, `fake.rs`, and `tui.rs`:
 
-- URL normalization (`normalize_base_url`)
-- SSO launch URL + passport (`build_sso_launch_url`, `generate_passport`)
-- Token parsing: `moodlemobile://token=...` (2- and 3-part base64, percent-encoded, raw wstoken)
-- Password login (`login/token.php`) and token verification (`core_webservice_get_site_info`)
-- Moodle REST calls (`core_webservice_get_site_info`, `core_enrol_get_users_courses`) with
-  API-error mapping (`invalidtoken` / `tokenexpired` -> "Session expired")
-- Authenticated URLs and `fetch` via `curl` (follows redirects up to 10)
-- Session load/save/remove under `$XDG_DATA_HOME/boodle/session.json` (0600, atomic, fsynced)
-- Hidden password/token prompts via `stty -echo`
-- Commands: `auth`, `status`, `courses`, `fetch`, `logout`, `--help`, `--version`
+- **CLI:** `auth` (SSO or `--password`), `status [--verify]`, `courses`, `fetch`, `logout`,
+  `config download-dir [PATH | --reset]`, `--help`, `--version`, and the TUI (`boodle` or
+  `boodle --fake`).
+- **Moodle client:** URL normalization, SSO launch URL/passport, mobile-token parsing,
+  password login, site info, courses, course contents (sections/modules/files), pages, forum
+  discussions/posts, assignment details + submission status, course assignments, authenticated
+  URLs, downloads, and Moodle API error mapping (`invalidtoken` / `tokenexpired`).
+- **Persistence:** XDG paths, `0600` atomic session, `config.json` (theme, course themes,
+  download directory), `state.json` (done markers, weekly marks, attached local files and
+  companion PDFs), `cache.json` (courses + sections keyed by site and user).
+- **TUI (`pkg/tui`):**
+  - Sidebar with academic-term groups, archived toggle (`H`), `/` live search, favourites,
+    progress, click/scroll support, 10 colour themes with first-run picker and live preview.
+  - Course outline with sections, modules, current-week highlight, completion checkboxes,
+    weekly marks (`m`), attached local files (`a`), fold/unfold (`Enter`/`Space`, `z`/`Z`).
+  - Detail views: module text/page content, file lists, URL/label pages, forum discussion
+    list and thread with attachments, assignment view with due date/status/grade, and text
+    preview for local files and downloaded text.
+  - Actions: download file/all (`d`/`D`), open via `xdg-open` (`o`), open links (`g`, `1–9`
+    picker), mark done (`x`), compile `.typ`/`.tex` (`c`), open/link companion PDF (`p`/`P`),
+    unlink local file (`Delete`), upcoming deadlines modal (`u`), settings modal (`t`), help
+    (`?`).
+  - Live network calls are synchronous (curl subprocess); startup loads disk cache, then
+    refreshes courses/sections before entering the TUI, and `r` refreshes on demand.
 
-Not ported yet: the 5.7k-line TUI, config/cache/local state, previews, downloads to files,
-pages/forums/assignments, HTML stripping, date logic.
+Not ported yet: inline Kitty image preview (images open via `xdg-open`), `$EDITOR` launch
+from inside the TUI, path Tab-completion in the attach-file modal, and background/asynchronous
+refresh.
 
 ## Build and test
 
@@ -32,8 +48,10 @@ Requires Blood 0.0.19 and Clang 16+.
 ```sh
 blood check
 blood test
-blood lint
 blood build -o ./boodle
+blood lint main.blood app.blood tui.blood tui_view.blood tui_tests.blood moodle.blood \
+  model.blood fake.blood dates.blood config.blood state.blood cache.blood appearance.blood \
+  downloads.blood paths.blood session.blood error.blood
 ```
 
 ## Try it against the mock server
@@ -44,10 +62,12 @@ export XDG_DATA_HOME=/tmp/boodle-xdg/data
 export XDG_CONFIG_HOME=/tmp/boodle-xdg/config
 export XDG_CACHE_HOME=/tmp/boodle-xdg/cache
 
+./boodle --fake                                    # offline demo TUI
 printf 'ada\ns3cret\n' | ./boodle auth http://127.0.0.1:18765 --password
+./boodle                                           # live TUI against mock Moodle
 ./boodle status --verify
 ./boodle courses
-./boodle fetch http://127.0.0.1:18765/pluginfile.php/1/hello.txt
+./boodle fetch http://127.0.0.1:18765/webservice/pluginfile.php/1/hello.txt
 ./boodle logout
 ```
 
@@ -57,7 +77,7 @@ Easy: `std.json` derives (missing `Option` fields decode as `None`), `std.enc` b
 `std.url`, `std.sys.spawn_stdin` + `PipeChild` for `curl --config -`, `AtomicFile` with mode
 `0600`, `std.test.TempDir`, and `?`/`catch` for error mapping.
 
-Friction worth knowing before the TUI port:
+Friction worth knowing before extending the port:
 
 - `let mut` is gone; locals are mutable by default. `mut` appears only on params/call sites.
 - Signature order is `needs { .. } fails { .. }`, and a `needs` block is not a trailing
@@ -70,3 +90,5 @@ Friction worth knowing before the TUI port:
 - Linear values (`PipeChild`, `AtomicFile`) must be consumed on every path; `errdefer` can't
   double-own something a later `commit` consumes.
 - `std.url.push_query` assumes an existing `?`/`&`; `push_with_query` is the one that adds it.
+- `pkg/tui` callbacks (`draw`, `on`, `on_event`) inherit the enclosing `run_app` needs row,
+  so synchronous filesystem/process calls work inside the event loop.

@@ -1,0 +1,206 @@
+namespace boodle.downloads
+
+pub fn sanitize_segment(raw: str) -> str {
+    let out = ""
+    let prev_space = false
+    let count: u64 = 0
+    for ch in raw.trim().chars() {
+        let mapped: u32 = if ch < 32u32 || ch == 127u32 || ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|' {
+            '_'
+        } else {
+            ch
+        }
+        let is_space = mapped == ' ' || mapped == '\t' || mapped == '\n' || mapped == '\r'
+        if is_space {
+            if !prev_space && out.len() > 0 {
+                out.push(" ")
+            }
+            prev_space = true
+        } else {
+            std.text.push_scalar(mut out, mapped)
+            prev_space = false
+        }
+        count += 1
+        if count >= 96 {
+            break
+        }
+    }
+    let trimmed = out.trim().trim_matches(".")
+    if trimmed.is_empty() {
+        "unnamed"
+    } else {
+        trimmed.clone()
+    }
+}
+
+pub fn target_path(
+    base_dir: str,
+    course: boodle.model.Course,
+    section_name: str,
+    file: boodle.model.ModuleFile,
+) -> str {
+    let label = course.shortname.trim()
+    let course_label = if label.is_empty() { course.fullname.clone() } else { label.clone() }
+    let path = std.path.join(base_dir, sanitize_segment(course_label))
+    path = std.path.join(path, sanitize_segment(section_name))
+    let segments = file.filepath.split("/")
+    for seg in segments {
+        let parts = seg.split("\\")
+        for part in parts {
+            let trimmed = part.trim()
+            if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+                continue
+            }
+            path = std.path.join(path, sanitize_segment(trimmed.clone()))
+        }
+    }
+    std.path.join(path, sanitize_segment(file.filename))
+}
+
+pub fn is_downloaded(path: str, expected_size: u64) -> bool needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    match stat {
+        .Some(st) => {
+            if st.kind is .File {
+                if expected_size > 0 { st.len == expected_size } else { st.len > 0 }
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+}
+
+pub fn is_image_file(file: boodle.model.ModuleFile) -> bool {
+    match file.mimetype {
+        .Some(mime) => mime == "image/png" || mime == "image/jpeg" || mime == "image/jpg" || mime == "image/webp" || mime == "image/gif",
+        .None => false
+    } || {
+        let lower = std.text.lower(file.filename)
+        lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".webp") || lower.ends_with(".gif")
+    }
+}
+
+pub fn is_text_file(file: boodle.model.ModuleFile) -> bool {
+    let by_mime = match file.mimetype {
+        .Some(mime) => mime.starts_with("text/") || mime == "application/json" || mime == "application/xml" || mime == "application/x-sh",
+        .None => false
+    }
+    if by_mime {
+        return true
+    }
+    let lower = std.text.lower(file.filename)
+    lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".typ") || lower.ends_with(".rs") || lower.ends_with(".c") || lower.ends_with(".h") || lower.ends_with(".cc") || lower.ends_with(".cpp") || lower.ends_with(".hpp") || lower.ends_with(".py") || lower.ends_with(".ml") || lower.ends_with(".mli") || lower.ends_with(".hs") || lower.ends_with(".java") || lower.ends_with(".js") || lower.ends_with(".ts") || lower.ends_with(".json") || lower.ends_with(".toml") || lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".sh") || lower.ends_with(".csv") || lower.ends_with(".sql") || lower.ends_with(".tex") || lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xml") || lower.ends_with(".css")
+}
+
+pub fn open_with_xdg(target: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, target)
+    try {
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+pub fn compile_source(path: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let lower = std.text.lower(path.trim().clone())
+    let is_typ = lower.ends_with(".typ")
+    let is_tex = lower.ends_with(".tex")
+    if !is_typ && !is_tex {
+        return .Err("not a .typ or .tex file")
+    }
+    let parent = std.path.parent(path) ?? "."
+    let filename = match std.path.file_name_view_in(std.path.host_flavor(), path) {
+        .Some(name) => name.to_owned(),
+        .None => path.clone()
+    }
+    let program = if is_typ { "typst" } else { "pdflatex" }
+    let cmd = std.sys.command(program)
+    if is_typ {
+        std.sys.arg(mut cmd, "compile")
+        std.sys.arg(mut cmd, filename)
+    } else {
+        std.sys.arg(mut cmd, "-interaction=nonstopmode")
+        std.sys.arg(mut cmd, filename)
+    }
+    std.sys.in_dir(mut cmd, parent)
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let res: Result<(), str> = try {
+        std.sys.Process.run(cmd)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("could not run ${program}"),
+        std.sys.Nonzero { .. } => .Err("${program} failed")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(msg) => return .Err(msg)
+    }
+    if path.len() < 4 {
+        return .Err("invalid source path")
+    }
+    let stem = path[0..path.len() - 4]
+    let pdf = "${stem}.pdf"
+    if is_downloaded(pdf, 0) {
+        .Ok(pdf)
+    } else {
+        .Err("${program} did not produce a PDF")
+    }
+}
+
+test "sanitize_segment strips unsafe path chars" {
+    assert sanitize_segment("Week 1 / Intro: *PDF*") == "Week 1 _ Intro_ _PDF_"
+    assert sanitize_segment("..") == "unnamed"
+    assert sanitize_segment("   ") == "unnamed"
+}
+
+test "target_path builds structured download location" {
+    let course = boodle.model.Course {
+        id: 1,
+        shortname: "AiSD-2026",
+        fullname: "Algorithms",
+        summary: "",
+        is_favourite: false,
+        hidden: false,
+        progress: .None,
+        format: .None,
+        startdate: .None,
+        enddate: .None,
+    }
+    let file = boodle.model.ModuleFile {
+        filename: "karatsuba.rs",
+        filepath: "/code/examples/",
+        filesize: 123,
+        fileurl: "",
+        timemodified: .None,
+        mimetype: .Some("text/plain"),
+    }
+    let dest = target_path("/tmp/boodle", course, "Week 1", file)
+    assert dest == "/tmp/boodle/AiSD-2026/Week 1/code/examples/karatsuba.rs"
+}
+
+test "detects image and text files" {
+    let img = boodle.model.ModuleFile {
+        filename: "diagram.png",
+        filepath: "/",
+        filesize: 100,
+        fileurl: "",
+        timemodified: .None,
+        mimetype: .Some("image/png"),
+    }
+    let code = boodle.model.ModuleFile {
+        filename: "solution.rs",
+        filepath: "/",
+        filesize: 100,
+        fileurl: "",
+        timemodified: .None,
+        mimetype: .None,
+    }
+    assert is_image_file(img)
+    assert !is_text_file(img)
+    assert is_text_file(code)
+    assert !is_image_file(code)
+}

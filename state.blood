@@ -1,0 +1,397 @@
+namespace boodle.state
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LocalEntry {
+    pub id: u64,
+    pub name: str,
+    pub path: str
+    @std.Json(omit_empty: true)
+    pub pdf_path: Option<str>
+}
+
+@derive(std.Json, std.Copy, std.Show)
+pub struct Score {
+    pub earned: f64,
+    pub max: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LocalFileList {
+    pub section_id: u64,
+    pub entries: Vec<LocalEntry>
+}
+
+@derive(std.Json, std.Show)
+pub struct SectionScore {
+    pub section_id: u64,
+    pub score: Score
+}
+
+@derive(std.Json, std.Show)
+pub struct LocalState {
+    @std.Json(default)
+    pub done_sections: Vec<u64>
+    @std.Json(default)
+    pub done_modules: Vec<u64>
+    @std.Json(default)
+    pub local_files: Vec<LocalFileList>
+    @std.Json(default)
+    pub section_scores: Vec<SectionScore>
+    @std.Json(omit_empty: true)
+    pub last_local_dir: Option<str>
+}
+
+pub fn default_state() -> LocalState {
+    LocalState {
+        done_sections: [],
+        done_modules: [],
+        local_files: [],
+        section_scores: [],
+        last_local_dir: .None,
+    }
+}
+
+pub fn load() -> LocalState needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let path = match boodle.paths.state_path() {
+        .Some(p) => p,
+        .None => return default_state()
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { err => fail boodle.error.from_io(err) }
+    if !exists {
+        return default_state()
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch { err => fail boodle.error.from_io(err) }
+    let parsed = try { std.json.decode_bytes<LocalState>(bytes.view_of())? } catch { bad => fail boodle.error.from_bad(bad) }
+    parsed
+}
+
+pub fn save(state: LocalState) needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let path = match boodle.paths.state_path() {
+        .Some(p) => p,
+        .None => fail boodle.error.Error.Io("set XDG_DATA_HOME or HOME")
+    }
+    let text = std.json.encode(state)
+    try { boodle.paths.write_atomic(path, text, false)? } catch { err => fail boodle.error.from_io(err) }
+}
+
+pub fn Score.parse(raw: str) -> Option<Score> {
+    let trimmed = raw.trim()
+    let pair: Option<std.text.Pair> = try { .Some(std.text.split_once(trimmed, "/")?) } catch { std.NotFound { .. } => .None }
+    match pair {
+        .Some(p) => {
+            let left = p.before.trim().replace(",", ".")
+            let right = p.after.trim().replace(",", ".")
+            let earned: Option<f64> = try { .Some(std.num.parse_f64(left)?) } catch { std.Malformed { .. } => .None }
+            let max: Option<f64> = try { .Some(std.num.parse_f64(right)?) } catch { std.Malformed { .. } => .None }
+            match (earned, max) {
+                (.Some(e), .Some(m)) => {
+                    if e.is_finite() && m.is_finite() && e >= 0.0 && m > 0.0 {
+                        .Some(Score { earned: e, max: m })
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn format_num(value: f64) -> str {
+    let rounded = (value * 100.0).round() / 100.0
+    let fract = rounded - rounded.trunc()
+    let abs_fract = if fract < 0.0 { -fract } else { fract }
+    if abs_fract < 0.000001 {
+        "${rounded.trunc().to_i64()}"
+    } else {
+        let s = ""
+        std.text.push_f64_trimmed(mut s, rounded, 2)
+        s
+    }
+}
+
+pub fn Score.format_short(score: Score) -> str {
+    "${format_num(score.earned)}/${format_num(score.max)}"
+}
+
+pub fn is_module_done(state: LocalState, module_id: u64) -> bool {
+    for id in state.done_modules {
+        if id == module_id { return true }
+    }
+    false
+}
+
+pub fn is_section_done(state: LocalState, section_id: u64, module_ids: [u64]) -> bool {
+    for id in state.done_sections {
+        if id == section_id { return true }
+    }
+    if module_ids.len() == 0 { return false }
+    for id in module_ids {
+        if !is_module_done(state, id) { return false }
+    }
+    true
+}
+
+pub fn done_count(state: LocalState, module_ids: [u64]) -> u64 {
+    let count: u64 = 0
+    for id in module_ids {
+        if is_module_done(state, id) { count += 1 }
+    }
+    count
+}
+
+pub fn remove_u64(mut list: Vec<u64>, value: u64) -> bool {
+    let idx: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i] == value {
+            idx = .Some(i)
+            break
+        }
+    }
+    match idx {
+        .Some(i) => {
+            let _ = list.remove(i) ?? 0
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn contains_u64(list: Vec<u64>, value: u64) -> bool {
+    for x in list {
+        if x == value { return true }
+    }
+    false
+}
+
+pub fn toggle_module(mut state: LocalState, section_id: u64, module_id: u64, sibling_ids: [u64]) -> bool {
+    if remove_u64(mut state.done_modules, module_id) {
+        let _ = remove_u64(mut state.done_sections, section_id)
+        false
+    } else {
+        state.done_modules.push(module_id)
+        let all_done = sibling_ids.len() > 0 && done_count(state, sibling_ids) == sibling_ids.len()
+        if all_done && !contains_u64(state.done_sections, section_id) {
+            state.done_sections.push(section_id)
+        }
+        true
+    }
+}
+
+pub fn toggle_section(mut state: LocalState, section_id: u64, module_ids: [u64]) -> bool {
+    if is_section_done(state, section_id, module_ids) {
+        let _ = remove_u64(mut state.done_sections, section_id)
+        for id in module_ids {
+            let _ = remove_u64(mut state.done_modules, id)
+        }
+        false
+    } else {
+        if !contains_u64(state.done_sections, section_id) {
+            state.done_sections.push(section_id)
+        }
+        for id in module_ids {
+            if !contains_u64(state.done_modules, id) {
+                state.done_modules.push(id)
+            }
+        }
+        true
+    }
+}
+
+pub fn local_entries(state: LocalState, section_id: u64) -> Vec<LocalEntry> {
+    for list in state.local_files {
+        if list.section_id == section_id {
+            return list.entries.clone()
+        }
+    }
+    []
+}
+
+pub fn add_local_entry(
+    mut state: LocalState,
+    section_id: u64,
+    raw_path: str,
+    custom_name: Option<str>,
+) -> LocalEntry needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = raw_path.trim().clone()
+    let expanded = boodle.paths.expand_tilde(trimmed.clone())
+    let parent = std.path.parent(expanded) ?? ""
+    if !parent.is_empty() {
+        state.last_local_dir = .Some("${parent}/")
+    }
+    let default_name: str = match std.path.file_name_view_in(std.path.host_flavor(), trimmed) {
+        .Some(n) => n.to_owned(),
+        .None => trimmed.clone()
+    }
+    let name = match custom_name {
+        .Some(n) => {
+            let t = n.trim()
+            if t.is_empty() { default_name } else { t.clone() }
+        }
+        .None => default_name
+    }
+    let id = next_local_id(state)
+    let pdf_path = detect_companion_pdf(trimmed)
+    let entry = LocalEntry { id, name, path: trimmed, pdf_path }
+    let found = false
+    for i in 0..state.local_files.len() {
+        if state.local_files[i].section_id == section_id {
+            state.local_files[i].entries.push(entry.clone())
+            found = true
+        }
+    }
+    if !found {
+        state.local_files.push(LocalFileList { section_id, entries: [entry.clone()] })
+    }
+    entry
+}
+
+priv fn next_local_id(state: LocalState) -> u64 {
+    let base: u64 = 1u64 << 62
+    let max_existing: u64 = base
+    for list in state.local_files {
+        for e in list.entries {
+            if e.id > max_existing {
+                max_existing = e.id
+            }
+        }
+    }
+    max_existing + 1
+}
+
+pub fn set_local_pdf(mut state: LocalState, section_id: u64, entry_id: u64, pdf_path: Option<str>) -> bool {
+    for i in 0..state.local_files.len() {
+        if state.local_files[i].section_id == section_id {
+            for j in 0..state.local_files[i].entries.len() {
+                if state.local_files[i].entries[j].id == entry_id {
+                    match pdf_path {
+                        .Some(p) => {
+                            let t = p.trim()
+                            state.local_files[i].entries[j].pdf_path = if t.is_empty() { .None } else { .Some(t.clone()) }
+                        }
+                        .None => state.local_files[i].entries[j].pdf_path = .None
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn remove_local_entry(mut state: LocalState, section_id: u64, entry_id: u64) -> bool {
+    let removed = false
+    for i in 0..state.local_files.len() {
+        if state.local_files[i].section_id == section_id {
+            let before = state.local_files[i].entries.len()
+            let kept: Vec<LocalEntry> = []
+            for e in state.local_files[i].entries {
+                if e.id != entry_id {
+                    kept.push(e.clone())
+                }
+            }
+            state.local_files[i].entries = kept
+            removed = state.local_files[i].entries.len() != before
+        }
+    }
+    if removed {
+        let _ = remove_u64(mut state.done_modules, entry_id)
+    }
+    removed
+}
+
+pub fn section_score(state: LocalState, section_id: u64) -> Option<Score> {
+    for item in state.section_scores {
+        if item.section_id == section_id {
+            return .Some(item.score)
+        }
+    }
+    .None
+}
+
+pub fn set_section_score(mut state: LocalState, section_id: u64, score: Option<Score>) -> () {
+    let idx: Option<u64> = .None
+    for i in 0..state.section_scores.len() {
+        if state.section_scores[i].section_id == section_id {
+            idx = .Some(i)
+        }
+    }
+    match (score, idx) {
+        (.Some(s), .Some(i)) => state.section_scores[i].score = s,
+        (.Some(s), .None) => state.section_scores.push(SectionScore { section_id, score: s }),
+        (.None, .Some(i)) => { let _ = state.section_scores.remove(i) ?? SectionScore { section_id: 0, score: Score { earned: 0.0, max: 1.0 } } },
+        (.None, .None) => {}
+    }
+}
+
+pub fn total_score(state: LocalState, section_ids: [u64]) -> Option<Score> {
+    let earned: f64 = 0.0
+    let max: f64 = 0.0
+    let count: u64 = 0
+    for id in section_ids {
+        match section_score(state, id) {
+            .Some(s) => {
+                earned += s.earned
+                max += s.max
+                count += 1
+            }
+            .None => {}
+        }
+    }
+    if count > 0 && max > 0.0 {
+        .Some(Score { earned, max })
+    } else {
+        .None
+    }
+}
+
+pub fn is_typst_or_latex(path: str) -> bool {
+    let lower = std.text.lower(path.trim().clone())
+    lower.ends_with(".typ") || lower.ends_with(".tex")
+}
+
+pub fn detect_companion_pdf(raw_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = raw_path.trim()
+    if !is_typst_or_latex(trimmed) {
+        return .None
+    }
+    let stem = trimmed[0..trimmed.len() - 4]
+    let candidate = "${stem}.pdf"
+    let expanded = boodle.paths.expand_tilde(candidate.clone())
+    let exists = try { std.sys.Fs.exists(expanded)? } catch { std.sys.IoError { .. } => false }
+    if exists { .Some(candidate) } else { .None }
+}
+
+test "score parsing and formatting" {
+    let s = Score.parse("8,5 / 10") ?? Score { earned: 0.0, max: 1.0 }
+    assert s.earned == 8.5
+    assert s.max == 10.0
+    assert s.format_short() == "8.5/10"
+    assert Score.parse("12") is .None
+    assert Score.parse("0/0") is .None
+}
+
+test "toggle module and section track completion" {
+    let state = default_state()
+    let mods = [10u64, 11u64]
+    assert toggle_module(mut state, 1, 10, mods)
+    assert !is_section_done(state, 1, mods)
+    assert toggle_module(mut state, 1, 11, mods)
+    assert is_section_done(state, 1, mods)
+    assert !toggle_section(mut state, 1, mods)
+    assert !is_section_done(state, 1, mods)
+    assert done_count(state, mods) == 0
+}
+
+test "local entries add and remove" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let state = default_state()
+        let entry = add_local_entry(mut state, 42, "/tmp/lab1.typ", .None)
+        assert entry.name == "lab1.typ"
+        assert local_entries(state, 42).len() == 1
+        assert set_local_pdf(mut state, 42, entry.id, .Some("/tmp/lab1.pdf"))
+        assert remove_local_entry(mut state, 42, entry.id)
+        assert local_entries(state, 42).len() == 0
+    }
+}

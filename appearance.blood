@@ -1,0 +1,106 @@
+namespace boodle.appearance
+
+pub struct Palette {
+    pub canvas: u32,
+    pub panel: u32,
+    pub selected: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub border: u32,
+    pub accent: u32
+}
+
+pub fn choices() -> Vec<str> {
+    ["mocha", "tokyo-night", "gruvbox", "nord", "dracula", "rose-pine", "kanagawa", "one-dark", "everforest", "solarized-dark"]
+}
+
+pub fn display_name(name: str) -> str {
+    if name == "mocha" { "Catppuccin Mocha" }
+    else if name == "tokyo-night" { "Tokyo Night" }
+    else if name == "gruvbox" { "Gruvbox Dark" }
+    else if name == "nord" { "Nord" }
+    else if name == "dracula" { "Dracula" }
+    else if name == "rose-pine" { "Rosé Pine" }
+    else if name == "kanagawa" { "Kanagawa" }
+    else if name == "one-dark" { "One Dark" }
+    else if name == "everforest" { "Everforest" }
+    else if name == "solarized-dark" { "Solarized Dark" }
+    else { "Catppuccin Mocha" }
+}
+
+pub fn normalize(name: str) -> str {
+    if name == "custom" || name == "" { "mocha" }
+    else if name == "ocean" { "nord" }
+    else if name == "dusk" { "dracula" }
+    else if name == "forest" { "everforest" }
+    else { name.clone() }
+}
+
+pub fn step(name: str, delta: i64) -> str {
+    let list = choices()
+    let current = normalize(name)
+    let idx: i64 = 0
+    for i in 0..list.len() {
+        if list[i] == current {
+            idx = i.to_i64()
+        }
+    }
+    let len = list.len().to_i64()
+    let next = (idx + delta) % len
+    let fixed = if next < 0 { next + len } else { next }
+    list[fixed.to_u64()].clone()
+}
+
+pub fn palette(name: str) -> Palette {
+    let n = normalize(name)
+    if n == "tokyo-night" {
+        Palette { canvas: 0x1a1b26, panel: 0x16161e, selected: 0x292e42, text: 0xc0caf5, muted: 0x787c99, border: 0x414868, accent: 0x7aa2f7 }
+    } else if n == "gruvbox" {
+        Palette { canvas: 0x282828, panel: 0x1d2021, selected: 0x504945, text: 0xebdbb2, muted: 0xbdae93, border: 0x665c54, accent: 0xfabd2f }
+    } else if n == "nord" {
+        Palette { canvas: 0x2e3440, panel: 0x242933, selected: 0x3b4252, text: 0xeceff4, muted: 0xd8dee9, border: 0x4c566a, accent: 0x88c0d0 }
+    } else if n == "dracula" {
+        Palette { canvas: 0x282a36, panel: 0x21222c, selected: 0x44475a, text: 0xf8f8f2, muted: 0xb6b9d6, border: 0x6272a4, accent: 0xbd93f9 }
+    } else if n == "rose-pine" {
+        Palette { canvas: 0x191724, panel: 0x1f1d2e, selected: 0x26233a, text: 0xe0def4, muted: 0x908caa, border: 0x524f67, accent: 0xebbcba }
+    } else if n == "kanagawa" {
+        Palette { canvas: 0x1f1f28, panel: 0x16161d, selected: 0x2a2a37, text: 0xdcd7ba, muted: 0xa6a69c, border: 0x54546d, accent: 0x7e9cd8 }
+    } else if n == "one-dark" {
+        Palette { canvas: 0x282c34, panel: 0x21252b, selected: 0x353b45, text: 0xabb2bf, muted: 0x7f848e, border: 0x4b5263, accent: 0x61afef }
+    } else if n == "everforest" {
+        Palette { canvas: 0x2d353b, panel: 0x232a2e, selected: 0x3d484d, text: 0xd3c6aa, muted: 0x9da9a0, border: 0x56635f, accent: 0xa7c080 }
+    } else if n == "solarized-dark" {
+        Palette { canvas: 0x002b36, panel: 0x073642, selected: 0x0d4a58, text: 0x93a1a1, muted: 0x657b83, border: 0x586e75, accent: 0x2aa198 }
+    } else {
+        Palette { canvas: 0x1e1e2e, panel: 0x181825, selected: 0x313244, text: 0xcdd6f4, muted: 0xa6adc8, border: 0x6c7086, accent: 0xcba6f7 }
+    }
+}
+
+pub fn theme_for(name: str, mode: ui.tokens.Theme, depth: terminal.ColorDepth) -> tui.Theme {
+    let base = tui.Theme.from(mode, depth)
+    let p = palette(name)
+    base.sunken = tui.Color.hex(p.panel)
+    base.base = tui.Color.hex(p.canvas)
+    base.raised = tui.Color.hex(p.panel)
+    base.overlay = tui.Color.hex(p.panel)
+    base.selected = tui.Color.hex(p.selected)
+    base.border = tui.Color.hex(p.border)
+    base.border_focus = tui.Color.hex(p.accent)
+    base.text = tui.InkPen { foreground: tui.Color.hex(p.text), attributes: base.text.attributes }
+    base.title = tui.InkPen { foreground: tui.Color.hex(p.text), attributes: base.title.attributes }
+    base.quiet = tui.InkPen { foreground: tui.Color.hex(p.muted), attributes: base.quiet.attributes }
+    base.faint = tui.InkPen { foreground: tui.Color.hex(p.muted), attributes: base.faint.attributes }
+    base.accent = tui.InkPen { foreground: tui.Color.hex(p.accent), attributes: base.accent.attributes }
+    base
+}
+
+test "theme choices wrap and normalize legacy names" {
+    let list = choices()
+    assert list.len() == 10
+    assert step("mocha", -1) == "solarized-dark"
+    assert step("solarized-dark", 1) == "mocha"
+    assert step("mocha", 1) == "tokyo-night"
+    assert normalize("custom") == "mocha"
+    assert normalize("nord") == "nord"
+    assert display_name("rose-pine") == "Rosé Pine"
+}

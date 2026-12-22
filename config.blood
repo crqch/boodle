@@ -1,0 +1,116 @@
+namespace boodle.config
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CourseTheme {
+    pub course_id: u64,
+    pub theme: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Config {
+    @std.Json(omit_empty: true)
+    pub download_dir: Option<str>
+    @std.Json(default)
+    pub theme: str
+    @std.Json(default)
+    pub theme_configured: bool
+    @std.Json(default)
+    pub course_themes: Vec<CourseTheme>
+}
+
+pub fn default_config() -> Config {
+    Config {
+        download_dir: .None,
+        theme: "mocha",
+        theme_configured: false,
+        course_themes: [],
+    }
+}
+
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let path = match boodle.paths.config_path() {
+        .Some(p) => p,
+        .None => return default_config()
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { err => fail boodle.error.from_io(err) }
+    if !exists {
+        return default_config()
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch { err => fail boodle.error.from_io(err) }
+    let parsed = try { std.json.decode_bytes<Config>(bytes.view_of())? } catch { bad => fail boodle.error.from_bad(bad) }
+    let theme = if parsed.theme.is_empty() { "mocha" } else { boodle.appearance.normalize(parsed.theme) }
+    Config {
+        download_dir: parsed.download_dir,
+        theme,
+        theme_configured: parsed.theme_configured,
+        course_themes: parsed.course_themes,
+    }
+}
+
+pub fn save(config: Config) needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let path = match boodle.paths.config_path() {
+        .Some(p) => p,
+        .None => fail boodle.error.Error.Io("set XDG_CONFIG_HOME or HOME")
+    }
+    let text = std.json.encode(config)
+    try { boodle.paths.write_atomic(path, text, false)? } catch { err => fail boodle.error.from_io(err) }
+}
+
+pub fn resolved_download_dir(config: Config) -> Option<str> needs { std.sys.Env } {
+    match config.download_dir {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                return .Some(boodle.paths.expand_tilde(trimmed.clone()))
+            }
+        }
+        .None => {}
+    }
+    boodle.paths.default_download_dir()
+}
+
+pub fn display_download_dir(config: Config) -> str needs { std.sys.Env } {
+    match config.download_dir {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                return trimmed.clone()
+            }
+        }
+        .None => {}
+    }
+    boodle.paths.default_download_dir() ?? "~/Downloads/boodle"
+}
+
+pub fn active_theme(config: Config, course_id: Option<u64>) -> str {
+    match course_id {
+        .Some(id) => {
+            for entry in config.course_themes {
+                if entry.course_id == id {
+                    return boodle.appearance.normalize(entry.theme)
+                }
+            }
+            boodle.appearance.normalize(config.theme)
+        }
+        .None => boodle.appearance.normalize(config.theme)
+    }
+}
+
+test "config json roundtrips with defaults" {
+    let cfg = Config {
+        download_dir: .Some("~/Studies/moodle"),
+        theme: "nord",
+        theme_configured: true,
+        course_themes: [CourseTheme { course_id: 7, theme: "dracula" }],
+    }
+    let text = std.json.encode(cfg)
+    let back = std.json.decode<Config>(text)?
+    assert back.theme == "nord"
+    assert back.theme_configured
+    assert back.download_dir == .Some("~/Studies/moodle")
+    assert back.course_themes.len() == 1
+    let legacy = std.json.decode<Config>("{}")?
+    assert legacy.theme.is_empty()
+    assert !legacy.theme_configured
+    assert legacy.course_themes.len() == 0
+}

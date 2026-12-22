@@ -466,8 +466,9 @@ pub fn login_with_password(
     ParsedToken { wstoken, privatetoken, signature: .None }
 }
 
-priv fn decode_html_entities(input: str) -> str {
-    input.replace("&amp;", "&")
+pub fn decode_html_entities(input: str) -> str {
+    input.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
@@ -506,6 +507,807 @@ pub fn parse_courses(move raw: Vec<RawCourse>) -> Vec<boodle.model.Course> {
         }
     }
     courses
+}
+
+
+@derive(std.Json)
+priv struct PagesResponse {
+    pages: Option<Vec<RawPage>>
+}
+
+@derive(std.Json)
+priv struct RawPage {
+    coursemodule: u64
+    content: Option<str>
+}
+
+@derive(std.Json)
+priv struct ForumDiscussionsResponse {
+    discussions: Option<Vec<RawDiscussion>>
+}
+
+@derive(std.Json)
+priv struct RawDiscussion {
+    id: Option<u64>
+    discussion: Option<u64>
+    name: Option<str>
+    subject: Option<str>
+    userfullname: Option<str>
+    timemodified: Option<i64>
+    created: Option<i64>
+    pinned: Option<bool>
+    message: Option<str>
+    attachments: Option<Vec<RawAttachment>>
+}
+
+@derive(std.Json)
+priv struct ForumPostsResponse {
+    posts: Option<Vec<RawPost>>
+}
+
+@derive(std.Json)
+priv struct RawPost {
+    id: Option<u64>
+    subject: Option<str>
+    author: Option<RawAuthor>
+    userfullname: Option<str>
+    timecreated: Option<i64>
+    created: Option<i64>
+    message: Option<str>
+    attachments: Option<Vec<RawAttachment>>
+}
+
+@derive(std.Json)
+priv struct RawAuthor {
+    fullname: Option<str>
+}
+
+@derive(std.Json)
+priv struct RawAttachment {
+    filename: Option<str>
+    filepath: Option<str>
+    filesize: Option<u64>
+    fileurl: Option<str>
+    url: Option<str>
+    timemodified: Option<i64>
+    mimetype: Option<str>
+}
+
+@derive(std.Json)
+priv struct AssignCoursesResponse {
+    courses: Option<Vec<RawAssignCourse>>
+}
+
+@derive(std.Json)
+priv struct RawAssignCourse {
+    id: Option<u64>
+    assignments: Option<Vec<RawAssignment>>
+}
+
+@derive(std.Json)
+priv struct RawAssignment {
+    id: u64
+    cmid: Option<u64>
+    name: Option<str>
+    intro: Option<str>
+    duedate: Option<i64>
+    cutoffdate: Option<i64>
+    introattachments: Option<Vec<RawAttachment>>
+}
+
+@derive(std.Json)
+priv struct AssignStatusResponse {
+    lastattempt: Option<RawLastAttempt>
+    feedback: Option<RawAssignFeedback>
+}
+
+@derive(std.Json)
+priv struct RawLastAttempt {
+    submission: Option<RawSubmission>
+    gradingstatus: Option<str>
+}
+
+@derive(std.Json)
+priv struct RawSubmission {
+    status: Option<str>
+    plugins: Option<Vec<RawSubmissionPlugin>>
+}
+
+@derive(std.Json)
+priv struct RawSubmissionPlugin {
+    fileareas: Option<Vec<RawFileArea>>
+}
+
+@derive(std.Json)
+priv struct RawFileArea {
+    files: Option<Vec<RawAttachment>>
+}
+
+@derive(std.Json)
+priv struct RawAssignFeedback {
+    gradefordisplay: Option<str>
+}
+
+@derive(std.Json)
+priv struct RawSection {
+    id: u64
+    section: Option<u64>
+    name: Option<str>
+    summary: Option<str>
+    visible: Option<u64>
+    modules: Option<Vec<RawModule>>
+}
+
+@derive(std.Json)
+priv struct RawModule {
+    id: u64
+    instance: Option<u64>
+    name: Option<str>
+    modname: Option<str>
+    description: Option<str>
+    url: Option<str>
+    uservisible: Option<bool>
+    contents: Option<Vec<RawContent>>
+}
+
+@derive(std.Json)
+priv struct RawContent {
+    @std.Json(rename: "type")
+    content_type: Option<str>
+    filename: Option<str>
+    filepath: Option<str>
+    filesize: Option<u64>
+    fileurl: Option<str>
+    timemodified: Option<i64>
+    mimetype: Option<str>
+}
+
+pub fn parse_attachments(move raw: Option<Vec<RawAttachment>>) -> Vec<boodle.model.ModuleFile> {
+    let out: Vec<boodle.model.ModuleFile> = []
+    let items = raw ?? []
+    for a in move items {
+        let filename = a.filename ?? ""
+        if filename.is_empty() {
+            continue
+        }
+        let fileurl = match a.fileurl {
+            .Some(u) if !u.is_empty() => u,
+            _ => a.url ?? ""
+        }
+        out.push(boodle.model.ModuleFile {
+            filename,
+            filepath: a.filepath ?? "/",
+            filesize: a.filesize ?? 0,
+            fileurl,
+            timemodified: a.timemodified,
+            mimetype: a.mimetype,
+        })
+    }
+    out
+}
+
+pub fn parse_module(move m: RawModule) -> boodle.model.Module {
+    let modname = m.modname ?? ""
+    let kind = boodle.model.ModuleKind.from_modname(modname)
+    let external_url: Option<str> = .None
+    let files: Vec<boodle.model.ModuleFile> = []
+    let raw_contents = m.contents ?? []
+    for item in move raw_contents {
+        let content_type = item.content_type ?? "file"
+        if content_type == "url" {
+            if external_url is .None {
+                match item.fileurl {
+                    .Some(u) if !u.is_empty() => external_url = .Some(u),
+                    _ => {}
+                }
+            }
+            continue
+        }
+        if content_type == "file" {
+            let filename = item.filename ?? ""
+            if !filename.is_empty() {
+                files.push(boodle.model.ModuleFile {
+                    filename,
+                    filepath: item.filepath ?? "/",
+                    filesize: item.filesize ?? 0,
+                    fileurl: item.fileurl ?? "",
+                    timemodified: item.timemodified,
+                    mimetype: item.mimetype,
+                })
+            }
+        }
+    }
+    let raw_description = m.description ?? ""
+    let stripped = strip_html(raw_description)
+    let description: Option<str> = if stripped.is_empty() { .None } else { .Some(stripped) }
+    let url: Option<str> = if kind is .Url {
+        match external_url {
+            .Some(u) => Option.Some(u),
+            .None => m.url
+        }
+    } else {
+        m.url
+    }
+    let raw_name = (m.name ?? "").trim().clone()
+    let decoded_name = decode_html_entities(raw_name)
+    let name = if decoded_name.is_empty() && kind is .Label {
+        match description {
+            .Some(d) => match d.lines().len() {
+                0 => "Note",
+                _ => d.lines()[0].clone()
+            },
+            .None => "Note"
+        }
+    } else if decoded_name.is_empty() {
+        "Untitled"
+    } else {
+        decoded_name
+    }
+    boodle.model.Module {
+        id: m.id,
+        instance: m.instance,
+        name,
+        kind,
+        description,
+        url,
+        contents: files,
+        page_content: .None,
+    }
+}
+
+pub fn parse_sections(move raw: Vec<RawSection>) -> Vec<boodle.model.Section> {
+    let out: Vec<boodle.model.Section> = []
+    for s in move raw {
+        let summary = strip_html(s.summary ?? "")
+        let raw_modules = s.modules ?? []
+        let modules: Vec<boodle.model.Module> = []
+        for m in move raw_modules {
+            let visible = m.uservisible ?? true
+            if visible {
+                modules.push(parse_module(move m))
+            }
+        }
+        let hidden = match s.visible {
+            .Some(v) if v == 0 => true,
+            _ => false
+        }
+        if hidden && modules.len() == 0 {
+            continue
+        }
+        if modules.len() == 0 && summary.is_empty() {
+            continue
+        }
+        let raw_name = (s.name ?? "").trim().clone()
+        let decoded = decode_html_entities(raw_name)
+        let section_num = s.section ?? 0
+        let name = if decoded.is_empty() { "Section $section_num" } else { decoded }
+        out.push(boodle.model.Section {
+            id: s.id,
+            section_num,
+            name,
+            summary,
+            modules,
+        })
+    }
+    out
+}
+
+pub fn parse_courses_response(move raw: Vec<RawCourse>) -> Vec<boodle.model.Course> {
+    parse_courses(move raw)
+}
+
+priv fn parse_forum_discussions(move raw: Vec<RawDiscussion>) -> Vec<boodle.model.ForumDiscussion> {
+    let out: Vec<boodle.model.ForumDiscussion> = []
+    for d in move raw {
+        let raw_subject = match d.subject {
+            .Some(subj) if !subj.trim().is_empty() => subj,
+            _ => d.name ?? ""
+        }
+        let subject = decode_html_entities(raw_subject.trim().clone())
+        let author = match d.userfullname {
+            .Some(a) => decode_html_entities(a.trim().clone()),
+            .None => "Unknown"
+        }
+        let modified = d.timemodified ?? d.created ?? 0
+        let id = d.discussion ?? d.id ?? 0
+        out.push(boodle.model.ForumDiscussion {
+            id,
+            subject,
+            author,
+            modified,
+            num_replies: 0,
+            pinned: d.pinned ?? false,
+            message: strip_html(d.message ?? ""),
+            attachments: parse_attachments(d.attachments),
+        })
+    }
+    out.sort_by { a, b =>
+        if a.pinned != b.pinned {
+            if a.pinned { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            b.modified.cmp(a.modified)
+        }
+    }
+    out
+}
+
+priv fn parse_forum_posts(move raw: Vec<RawPost>) -> Vec<boodle.model.ForumPost> {
+    let out: Vec<boodle.model.ForumPost> = []
+    for p in move raw {
+        let author = match p.author {
+            .Some(a) => match a.fullname {
+                .Some(name) => decode_html_entities(name.trim().clone()),
+                .None => "Unknown"
+            },
+            .None => match p.userfullname {
+                .Some(name) => decode_html_entities(name.trim().clone()),
+                .None => "Unknown"
+            }
+        }
+        out.push(boodle.model.ForumPost {
+            id: p.id ?? 0,
+            subject: decode_html_entities((p.subject ?? "").trim().clone()),
+            author,
+            created: p.timecreated ?? p.created ?? 0,
+            message: strip_html(p.message ?? ""),
+            attachments: parse_attachments(p.attachments),
+        })
+    }
+    out.sort_by { a, b => a.created.cmp(b.created) }
+    out
+}
+
+priv fn parse_assignment_details(
+    move assign: RawAssignment,
+    move status: Option<AssignStatusResponse>,
+) -> boodle.model.AssignmentDetails {
+    let due_date: Option<i64> = match assign.duedate {
+        .Some(d) if d > 0 => Option.Some(d),
+        _ => Option.None
+    }
+    let cutoff_date: Option<i64> = match assign.cutoffdate {
+        .Some(d) if d > 0 => Option.Some(d),
+        _ => Option.None
+    }
+    let intro_attachments = parse_attachments(assign.introattachments)
+    let submission_status: Option<str> = .None
+    let grading_status: Option<str> = .None
+    let grade: Option<str> = .None
+    let submission_files: Vec<boodle.model.ModuleFile> = []
+    match status {
+        .Some(st) => {
+            match st.lastattempt {
+                .Some(last) => {
+                    match last.gradingstatus {
+                        .Some(g) if !g.is_empty() => grading_status = .Some(g),
+                        _ => {}
+                    }
+                    match last.submission {
+                        .Some(sub) => {
+                            match sub.status {
+                                .Some(stt) if !stt.is_empty() => submission_status = .Some(stt),
+                                _ => {}
+                            }
+                            let plugins = sub.plugins ?? []
+                            for plugin in move plugins {
+                                let areas = plugin.fileareas ?? []
+                                for area in move areas {
+                                    let files = parse_attachments(area.files)
+                                    for f in move files {
+                                        submission_files.push(f)
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            match st.feedback {
+                .Some(fb) => {
+                    match fb.gradefordisplay {
+                        .Some(g) => {
+                            let stripped = strip_html(g)
+                            if !stripped.is_empty() {
+                                grade = .Some(stripped)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let name = decode_html_entities((assign.name ?? "").trim().clone())
+    boodle.model.AssignmentDetails {
+        id: assign.id,
+        cmid: assign.cmid ?? 0,
+        name,
+        intro: strip_html(assign.intro ?? ""),
+        due_date,
+        cutoff_date,
+        submission_status,
+        grading_status,
+        grade,
+        intro_attachments,
+        submission_files,
+    }
+}
+
+pub fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+pub fn extract_href(tag_buf: str) -> Option<str> {
+    let lower = std.text.lower(tag_buf)
+    let idx = match find_opt(lower, "href=") {
+        .Some(i) => i,
+        .None => return .None
+    }
+    let rest = tag_buf[idx + 5..].trim_start()
+    let raw: str = if rest.starts_with("\"") {
+        let after = rest[1..]
+        match find_opt(after, "\"") {
+            .Some(end) => after[0..end].clone(),
+            .None => return .None
+        }
+    } else if rest.starts_with("'") {
+        let after = rest[1..]
+        match find_opt(after, "'") {
+            .Some(end) => after[0..end].clone(),
+            .None => return .None
+        }
+    } else {
+        let words = rest.split_whitespace()
+        if words.len() == 0 { return .None }
+        words[0].clone()
+    }
+    let decoded = decode_html_entities(raw.trim().clone())
+    if decoded.starts_with("http://") || decoded.starts_with("https://") {
+        .Some(decoded)
+    } else {
+        .None
+    }
+}
+
+pub fn strip_html(html: str) -> str {
+    let out = ""
+    let in_tag = false
+    let tag_buf = ""
+    let active_href: Option<str> = .None
+    let active_link_text = ""
+    for ch in html.chars() {
+        if ch == '<' {
+            in_tag = true
+            tag_buf = ""
+        } else if ch == '>' && in_tag {
+            in_tag = false
+            let parts = tag_buf.split_whitespace()
+            let tag = if parts.len() > 0 { std.text.lower(parts[0]) } else { "" }
+            if tag == "a" {
+                match extract_href(tag_buf) {
+                    .Some(href) => {
+                        active_href = .Some(href)
+                        active_link_text = ""
+                    }
+                    .None => {}
+                }
+            } else if tag == "/a" {
+                match active_href {
+                    .Some(href) => {
+                        let label = decode_html_entities(active_link_text.trim().clone())
+                        if active_link_text.len() > 0 && out.ends_with(active_link_text) {
+                            let keep = out.len() - active_link_text.len()
+                            out = out[0..keep].clone()
+                        }
+                        if label.is_empty() || trim_end_set(label, "/") == trim_end_set(href, "/") {
+                            out.push(href)
+                        } else {
+                            let safe_label = label.replace("[", "").replace("]", "")
+                            out.push("[")
+                            out.push(safe_label)
+                            out.push("](")
+                            out.push(href)
+                            out.push(")")
+                        }
+                        active_href = .None
+                        active_link_text = ""
+                    }
+                    .None => {}
+                }
+            } else if tag == "br" || tag == "br/" || tag == "/p" || tag == "/div" || tag == "/li" || tag == "/h1" || tag == "/h2" || tag == "/h3" || tag == "/h4" || tag == "/tr" {
+                if !out.ends_with("\n") {
+                    out.push("\n")
+                }
+            } else if tag == "li" {
+                if out.len() > 0 && !out.ends_with("\n") {
+                    out.push("\n")
+                }
+                out.push("• ")
+            }
+        } else if in_tag {
+            std.text.push_scalar(mut tag_buf, ch)
+        } else {
+            std.text.push_scalar(mut out, ch)
+            if active_href is .Some(_) {
+                std.text.push_scalar(mut active_link_text, ch)
+            }
+        }
+    }
+    let decoded = decode_html_entities(out)
+    let cleaned: Vec<str> = []
+    let prev_blank = false
+    for line in decoded.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            if !prev_blank && cleaned.len() > 0 {
+                cleaned.push("")
+            }
+            prev_blank = true
+        } else {
+            cleaned.push(trimmed.clone())
+            prev_blank = false
+        }
+    }
+    while cleaned.len() > 0 && cleaned[cleaned.len() - 1].is_empty() {
+        let _ = cleaned.pop() ?? ""
+    }
+    std.text.join(cleaned, "\n")
+}
+
+priv fn trim_end_set(s: str, cut: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        let found = for i in 0..cut.len() {
+            if cut.byte(i) == b { break true }
+        } else { false }
+        if !found { break }
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn collect_bare_links(text: str, mut links: Vec<boodle.model.TextLink>) {
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches("()[]<>\"',;")
+        let candidate = match find_opt(trimmed, "https://") {
+            .Some(idx) => trimmed[idx..],
+            .None => match find_opt(trimmed, "http://") {
+                .Some(idx) => trimmed[idx..],
+                .None => continue
+            }
+        }
+        let cleaned = trim_end_set(candidate, ".,;:)]>\"'")
+        if cleaned.len() > 8 {
+            let exists = false
+            for l in links {
+                if l.url == cleaned {
+                    exists = true
+                }
+            }
+            if !exists {
+                links.push(boodle.model.TextLink { label: cleaned.clone(), url: cleaned.clone() })
+            }
+        }
+    }
+}
+
+pub fn extract_links(text: str) -> Vec<boodle.model.TextLink> {
+    let links: Vec<boodle.model.TextLink> = []
+    let rest = text.clone()
+    while rest.len() > 0 {
+        match find_opt(rest, "[") {
+            .Some(open_bracket) => {
+                let after_open = rest[open_bracket + 1..]
+                match find_opt(after_open, "](") {
+                    .Some(close_rel) => {
+                        let close_bracket = open_bracket + 1 + close_rel
+                        let after_paren = rest[close_bracket + 2..]
+                        if after_paren.starts_with("https://") || after_paren.starts_with("http://") {
+                            match find_opt(after_paren, ")") {
+                                .Some(close_paren) => {
+                                    collect_bare_links(rest[0..open_bracket], mut links)
+                                    let label = rest[open_bracket + 1..close_bracket].trim().clone()
+                                    let url = after_paren[0..close_paren].trim().clone()
+                                    if !url.is_empty() {
+                                        let exists = false
+                                        for l in links {
+                                            if l.url == url { exists = true }
+                                        }
+                                        if !exists {
+                                            let use_label = if label.is_empty() { url.clone() } else { label }
+                                            links.push(boodle.model.TextLink { label: use_label, url })
+                                        }
+                                    }
+                                    rest = after_paren[close_paren + 1..].clone()
+                                    continue
+                                }
+                                .None => {}
+                            }
+                        }
+                        collect_bare_links(rest[0..=open_bracket], mut links)
+                        rest = rest[open_bracket + 1..].clone()
+                        continue
+                    }
+                    .None => {}
+                }
+                collect_bare_links(rest, mut links)
+                break
+            }
+            .None => {
+                collect_bare_links(rest, mut links)
+                break
+            }
+        }
+    }
+    links
+}
+
+pub fn MoodleClient.get_course_contents(
+    client: MoodleClient,
+    course_id: u64,
+) -> Vec<boodle.model.Section> needs { std.sys.Process } fails { boodle.error.Error } {
+    let cid = "${course_id}"
+    let raw = client.call<Vec<RawSection>>("core_course_get_contents", [("courseid", cid)])?
+    parse_sections(move raw)
+}
+
+pub fn MoodleClient.get_course_pages(
+    client: MoodleClient,
+    course_id: u64,
+) -> Map<u64, str> needs { std.sys.Process } fails { boodle.error.Error } {
+    let cid = "${course_id}"
+    let raw = client.call<PagesResponse>("mod_page_get_pages_by_courses", [("courseids[0]", cid)])?
+    let pages: Map<u64, str> = Map.new()
+    let items = raw.pages ?? []
+    for page in move items {
+        pages.insert(page.coursemodule, strip_html(page.content ?? ""))
+    }
+    pages
+}
+
+pub fn MoodleClient.get_forum_discussions(
+    client: MoodleClient,
+    forum_id: u64,
+) -> Vec<boodle.model.ForumDiscussion> needs { std.sys.Process } fails { boodle.error.Error } {
+    let fid = "${forum_id}"
+    let raw: ForumDiscussionsResponse = try {
+        client.call<ForumDiscussionsResponse>("mod_forum_get_forum_discussions", [("forumid", fid.clone())])?
+    } catch {
+        _ => client.call<ForumDiscussionsResponse>("mod_forum_get_forum_discussions_paginated", [("forumid", fid)])?
+    }
+    parse_forum_discussions(raw.discussions ?? [])
+}
+
+pub fn MoodleClient.get_discussion_posts(
+    client: MoodleClient,
+    discussion_id: u64,
+) -> Vec<boodle.model.ForumPost> needs { std.sys.Process } fails { boodle.error.Error } {
+    let did = "${discussion_id}"
+    let raw: ForumPostsResponse = try {
+        client.call<ForumPostsResponse>("mod_forum_get_discussion_posts", [("discussionid", did.clone())])?
+    } catch {
+        _ => client.call<ForumPostsResponse>("mod_forum_get_forum_discussion_posts", [("discussionid", did)])?
+    }
+    parse_forum_posts(raw.posts ?? [])
+}
+
+pub fn MoodleClient.get_assignment_details(
+    client: MoodleClient,
+    course_id: u64,
+    cmid: u64,
+    instance_id: Option<u64>,
+) -> boodle.model.AssignmentDetails needs { std.sys.Process } fails { boodle.error.Error } {
+    let cid = "${course_id}"
+    let resp = client.call<AssignCoursesResponse>("mod_assign_get_assignments", [("courseids[0]", cid)])?
+    let courses = resp.courses ?? []
+    let found: Option<RawAssignment> = .None
+    for course in move courses {
+        let assigns = course.assignments ?? []
+        for assign in move assigns {
+            let acmid = assign.cmid ?? 0
+            let matches_instance = match instance_id {
+                .Some(inst) => assign.id == inst,
+                .None => false
+            }
+            if acmid == cmid || matches_instance {
+                if found is .None {
+                    found = .Some(assign)
+                }
+            }
+        }
+    }
+    let raw_assign = match found {
+        .Some(a) => a,
+        .None => fail boodle.error.Error.Decode("assignment not found in Moodle response")
+    }
+    let aid = "${raw_assign.id}"
+    let status_res: Result<AssignStatusResponse, boodle.error.Error> = try {
+        .Ok(client.call<AssignStatusResponse>("mod_assign_get_submission_status", [("assignid", aid)])?)
+    } catch {
+        err => .Err(err)
+    }
+    let status: Option<AssignStatusResponse> = status_res.ok()
+    parse_assignment_details(move raw_assign, move status)
+}
+
+pub fn MoodleClient.get_courses_assignments(
+    client: MoodleClient,
+    course_ids: Vec<u64>,
+) -> Vec<(u64, boodle.model.AssignmentDetails)> needs { std.sys.Process } fails { boodle.error.Error } {
+    if course_ids.len() == 0 {
+        return []
+    }
+    let params: Vec<(str, str)> = []
+    for i in 0..course_ids.len() {
+        params.push(("courseids[${i}]", "${course_ids[i]}"))
+    }
+    let resp = client.call<AssignCoursesResponse>("mod_assign_get_assignments", params)?
+    let results: Vec<(u64, boodle.model.AssignmentDetails)> = []
+    let courses = resp.courses ?? []
+    for course in move courses {
+        let cid = course.id ?? 0
+        let assigns = course.assignments ?? []
+        for assign in move assigns {
+            results.push((cid, parse_assignment_details(move assign, .None)))
+        }
+    }
+    results
+}
+
+pub fn MoodleClient.download_file(
+    client: MoodleClient,
+    fileurl: str,
+    dest: str,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { boodle.error.Error } {
+    let url = client.authenticated_url(fileurl)?
+    let parent = std.path.parent(dest) ?? "."
+    try { std.sys.Fs.make_dir_all(parent)? } catch { err => fail boodle.error.from_io(err) }
+    let tmp = "${dest}.part"
+    let config = "url = \""
+    config.push(curl_quote(url))
+    config.push("\"\noutput = \"")
+    config.push(curl_quote(tmp))
+    config.push("\"\nuser-agent = \"")
+    config.push(USER_AGENT)
+    config.push("\"\nmax-time = \"120\"\nlocation\nmax-redirs = \"10\"\n")
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--fail")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https,http")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { err => fail boodle.error.from_io(err) }
+    let write_failed: bool = try {
+        child.write_all(config)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    if write_failed {
+        child.abort()
+        fail boodle.error.Error.Http("failed to send download request to curl")
+    }
+    let output = try { child.close()? } catch { err => fail boodle.error.from_io(err) }
+    let status_ok = match output.status {
+        .Code { code } => code == 0,
+        _ => false
+    }
+    if !status_ok {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        let detail = output.stderr.trim()
+        let msg = if detail.is_empty() { "curl download failed" } else { "curl download failed: $detail" }
+        fail boodle.error.Error.Http(msg)
+    }
+    try { std.sys.Fs.rename(tmp, dest)? } catch { err => fail boodle.error.from_io(err) }
+    dest.clone()
 }
 
 test "normalize_base_url_handles_bare_hosts_and_trailing_slashes" {
@@ -591,4 +1393,77 @@ test "parse_courses_sorts_favourites_first_and_decodes_entities" {
     assert courses.len() == 2
     assert courses[0].id == 1
     assert courses[1].fullname == "Functional & Logic Programming"
+}
+
+test "strip_html_handles_paragraphs_lists_and_entities" {
+    let html = r#"<p>Hello &amp; welcome</p><ul><li>One</li><li>Two</li></ul>"#
+    let out = strip_html(html)
+    assert out == "Hello & welcome\n• One\n• Two"
+}
+
+test "strip_html_preserves_hyperlinks_without_duplicating_raw_urls" {
+    let html = r#"<p>See <a href="https://example.edu/slides?a=1&amp;b=2">Lecture Slides</a> and <a href="https://rust-lang.org">https://rust-lang.org</a>.</p>"#
+    let out = strip_html(html)
+    assert out.contains("[Lecture Slides](https://example.edu/slides?a=1&b=2)")
+    assert out.contains("and https://rust-lang.org.")
+    let links = extract_links(out)
+    assert links.len() == 2
+    assert links[0].label == "Lecture Slides"
+    assert links[1].url == "https://rust-lang.org"
+}
+
+test "parse_sections_extracts_url_and_skips_invisible_modules" {
+    let raw = std.json.decode<Vec<RawSection>>(r#"[
+        {"id":10,"section":1,"name":"Week 1","visible":1,"modules":[
+            {"id":100,"name":"Docs","modname":"url","url":"https://moodle.local/mod/url/view.php?id=100","uservisible":true,
+             "contents":[{"type":"url","fileurl":"https://example.org/docs"}]},
+            {"id":101,"name":"Hidden","modname":"label","uservisible":false},
+            {"id":102,"name":"Slides","modname":"resource","uservisible":true,
+             "contents":[{"type":"file","filename":"slides.pdf","filepath":"/","filesize":1234,"fileurl":"https://moodle.local/file.pdf"}]}
+        ]},
+        {"id":11,"section":2,"name":"Empty","visible":0,"modules":[]}
+    ]"#)?
+    let sections = parse_sections(move raw)
+    assert sections.len() == 1
+    assert sections[0].modules.len() == 2
+    assert sections[0].modules[0].kind is .Url
+    assert sections[0].modules[0].url == .Some("https://example.org/docs")
+    assert sections[0].modules[1].contents[0].filename == "slides.pdf"
+    assert sections[0].modules[1].badge() == "PDF"
+}
+
+test "parse_forum_discussions_orders_pinned_then_recent" {
+    let raw = std.json.decode<Vec<RawDiscussion>>(r#"[
+        {"id":1,"name":"Old","userfullname":"A","created":100,"pinned":false,"message":"<p>old</p>"},
+        {"id":2,"discussion":22,"subject":"Pinned &amp; new","userfullname":"B","timemodified":200,"pinned":true,"message":"<p>new</p>"},
+        {"id":3,"name":"Recent","userfullname":"C","timemodified":300,"pinned":false,"message":"<p>recent</p>"}
+    ]"#)?
+    let discussions = parse_forum_discussions(move raw)
+    assert discussions.len() == 3
+    assert discussions[0].id == 22
+    assert discussions[0].subject == "Pinned & new"
+    assert discussions[1].id == 3
+    assert discussions[2].id == 1
+}
+
+test "parse_assignment_details_extracts_status_and_files" {
+    let assign = std.json.decode<RawAssignment>(r#"{
+        "id":21,"cmid":10122,"name":"Lab 2","intro":"<p>Do it</p>","duedate":1798000000,
+        "introattachments":[{"filename":"spec.pdf","filepath":"/","filesize":245000,"fileurl":"https://moodle.local/spec.pdf"}]
+    }"#)?
+    let status = std.json.decode<AssignStatusResponse>(r#"{
+        "lastattempt":{"gradingstatus":"graded","submission":{"status":"submitted","plugins":[
+            {"fileareas":[{"files":[{"filename":"solution.rs","filepath":"/","filesize":3420,"fileurl":"https://moodle.local/solution.rs"}]}]}
+        ]}},
+        "feedback":{"gradefordisplay":"<p>10.0 / 10.0</p>"}
+    }"#)?
+    let details = parse_assignment_details(move assign, .Some(status))
+    assert details.name == "Lab 2"
+    assert details.intro == "Do it"
+    assert details.submission_status == .Some("submitted")
+    assert details.grading_status == .Some("graded")
+    assert details.grade == .Some("10.0 / 10.0")
+    assert details.intro_attachments.len() == 1
+    assert details.submission_files.len() == 1
+    assert details.submission_files[0].filename == "solution.rs"
 }
