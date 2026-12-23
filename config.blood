@@ -7,9 +7,17 @@ pub struct CourseTheme {
 }
 
 @derive(std.Json, std.Eq, std.Show)
+pub struct CourseDownloadDir {
+    pub course_id: u64,
+    pub dir: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
 pub struct Config {
     @std.Json(omit_empty: true)
     pub download_dir: Option<str>
+    @std.Json(default)
+    pub course_download_dirs: Vec<CourseDownloadDir>
     @std.Json(default)
     pub theme: str
     @std.Json(default)
@@ -21,6 +29,7 @@ pub struct Config {
 pub fn default_config() -> Config {
     Config {
         download_dir: .None,
+        course_download_dirs: [],
         theme: "mocha",
         theme_configured: false,
         course_themes: [],
@@ -41,6 +50,7 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { boodle.error.E
     let theme = if parsed.theme.is_empty() { "mocha" } else { boodle.appearance.normalize(parsed.theme) }
     Config {
         download_dir: parsed.download_dir,
+        course_download_dirs: parsed.course_download_dirs,
         theme,
         theme_configured: parsed.theme_configured,
         course_themes: parsed.course_themes,
@@ -82,6 +92,72 @@ pub fn display_download_dir(config: Config) -> str needs { std.sys.Env } {
     boodle.paths.default_download_dir() ?? "~/Downloads/boodle"
 }
 
+pub fn course_download_dir_override(config: Config, course_id: u64) -> Option<str> {
+    for entry in config.course_download_dirs {
+        if entry.course_id == course_id {
+            let trimmed = entry.dir.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn course_download_dir_input(config: Config, course_id: u64) -> Option<str> {
+    course_download_dir_override(config, course_id)
+}
+
+pub fn display_course_download_dir(config: Config, course_id: Option<u64>) -> str {
+    match course_id {
+        .Some(id) => match course_download_dir_override(config, id) {
+            .Some(dir) => dir,
+            .None => "Inherit (app default)"
+        },
+        .None => "No course selected"
+    }
+}
+
+pub fn set_course_download_dir(mut config: Config, course_id: u64, raw: Option<str>) -> () {
+    let cleaned: Option<str> = match raw {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+        }
+        .None => .None
+    }
+    let kept: Vec<CourseDownloadDir> = []
+    let found = false
+    for entry in config.course_download_dirs {
+        if entry.course_id == course_id {
+            found = true
+            match cleaned {
+                .Some(dir) => kept.push(CourseDownloadDir { course_id, dir: dir.clone() }),
+                .None => {}
+            }
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    if !found {
+        match cleaned {
+            .Some(dir) => kept.push(CourseDownloadDir { course_id, dir: dir.clone() }),
+            .None => {}
+        }
+    }
+    config.course_download_dirs = kept
+}
+
+pub fn resolved_course_download_dir(config: Config, course: boodle.model.Course) -> Option<str> needs { std.sys.Env } {
+    match course_download_dir_override(config, course.id) {
+        .Some(custom) => .Some(boodle.paths.expand_tilde(custom)),
+        .None => match resolved_download_dir(config) {
+            .Some(base) => .Some(boodle.downloads.course_dir(base, course)),
+            .None => .None
+        }
+    }
+}
+
 pub fn active_theme(config: Config, course_id: Option<u64>) -> str {
     match course_id {
         .Some(id) => {
@@ -99,6 +175,7 @@ pub fn active_theme(config: Config, course_id: Option<u64>) -> str {
 test "config json roundtrips with defaults" {
     let cfg = Config {
         download_dir: .Some("~/Studies/moodle"),
+        course_download_dirs: [CourseDownloadDir { course_id: 7, dir: "/tmp/algorithms" }],
         theme: "nord",
         theme_configured: true,
         course_themes: [CourseTheme { course_id: 7, theme: "dracula" }],
@@ -108,9 +185,38 @@ test "config json roundtrips with defaults" {
     assert back.theme == "nord"
     assert back.theme_configured
     assert back.download_dir == .Some("~/Studies/moodle")
+    assert back.course_download_dirs.len() == 1
     assert back.course_themes.len() == 1
     let legacy = std.json.decode<Config>("{}")?
     assert legacy.theme.is_empty()
     assert !legacy.theme_configured
     assert legacy.course_themes.len() == 0
+    assert legacy.course_download_dirs.len() == 0
+}
+
+test "resolves default and custom course download directories" {
+    provide { std.sys.SystemEnv } {
+        let config = default_config()
+        config.download_dir = .Some("/tmp/boodle-base")
+        let course = boodle.model.Course {
+            id: 1,
+            shortname: "AiSD",
+            fullname: "Algorithms",
+            summary: "",
+            is_favourite: false,
+            hidden: false,
+            progress: .None,
+            format: .None,
+            startdate: .None,
+            enddate: .None,
+        }
+        assert resolved_course_download_dir(config, course) == .Some("/tmp/boodle-base/AiSD")
+        set_course_download_dir(mut config, 1, .Some("/tmp/studies/algorithms"))
+        assert resolved_course_download_dir(config, course) == .Some("/tmp/studies/algorithms")
+        assert display_course_download_dir(config, .Some(1)) == "/tmp/studies/algorithms"
+        set_course_download_dir(mut config, 1, .Some("   "))
+        assert resolved_course_download_dir(config, course) == .Some("/tmp/boodle-base/AiSD")
+        assert display_course_download_dir(config, .Some(1)) == "Inherit (app default)"
+        assert display_course_download_dir(config, .None) == "No course selected"
+    }
 }

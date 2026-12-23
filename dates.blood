@@ -268,13 +268,26 @@ priv fn push_2(mut s: str, n: u64) {
     std.text.push_u64(mut s, n)
 }
 
+priv fn push_4(mut s: str, n: u64) {
+    if n < 1000 {
+        s.push("0")
+    }
+    if n < 100 {
+        s.push("0")
+    }
+    if n < 10 {
+        s.push("0")
+    }
+    std.text.push_u64(mut s, n)
+}
+
 pub fn format_unix_date(secs: i64) -> str {
     if secs <= 0 {
         return "—"
     }
     let d = CivilDate.from_unix_secs(secs)
     let out = ""
-    std.text.push_u64(mut out, d.year.to_u64())
+    push_4(mut out, d.year.to_u64())
     out.push("-")
     push_2(mut out, d.month.to_u64())
     out.push("-")
@@ -291,7 +304,7 @@ pub fn format_unix_datetime(secs: i64) -> str {
     let hour = (rem / 3600).to_u64()
     let minute = ((rem % 3600) / 60).to_u64()
     let out = ""
-    std.text.push_u64(mut out, d.year.to_u64())
+    push_4(mut out, d.year.to_u64())
     out.push("-")
     push_2(mut out, d.month.to_u64())
     out.push("-")
@@ -364,7 +377,7 @@ pub fn is_current_week_section(
             _ => {}
         }
     }
-    match parse_section_date_range(section_name, today.year) {
+    match parse_section_date_range(section_name, today) {
         .Some(range) => {
             let today_day = today.to_days()
             today_day >= range.0 && today_day <= range.1
@@ -373,8 +386,8 @@ pub fn is_current_week_section(
     }
 }
 
-pub fn parse_section_date_range(name: str, default_year: i32) -> Option<(i64, i64)> {
-    let dates = extract_dates(name, default_year)
+pub fn parse_section_date_range(name: str, today: CivilDate) -> Option<(i64, i64)> {
+    let dates = extract_dates(name, today.year)
     if dates.len() == 0 {
         return .None
     }
@@ -384,13 +397,17 @@ pub fn parse_section_date_range(name: str, default_year: i32) -> Option<(i64, i6
     }
     let first = dates[0]
     let second = dates[1]
-    let start = first.to_days()
-    let end = second.to_days()
-    if end < start {
-        .Some((start, second.to_days()))
-    } else {
-        .Some((start, end))
+    if second.to_days() < first.to_days() {
+        // Handle year wraparound like "29 December - 4 January".
+        if today.month == 1 && first.month == 12 {
+            let start = CivilDate { year: first.year - 1, month: first.month, day: first.day }
+            return .Some((start.to_days(), second.to_days()))
+        } else {
+            let end = CivilDate { year: second.year + 1, month: second.month, day: second.day }
+            return .Some((first.to_days(), end.to_days()))
+        }
     }
+    .Some((first.to_days(), second.to_days()))
 }
 
 priv fn extract_dates(text: str, default_year: i32) -> Vec<CivilDate> {
@@ -662,4 +679,6 @@ test "detects current week from section dates and weekly format" {
     let start_ts = CivilDate { year: 2026, month: 12, day: 7 }.to_days() * SECONDS_PER_DAY
     assert is_current_week_section(.Some("weeks"), .Some(start_ts), 1, "Week 1", today)
     assert !is_current_week_section(.Some("weeks"), .Some(start_ts), 2, "Week 2", today)
+    let jan = CivilDate { year: 2027, month: 1, day: 2 }
+    assert is_current_week_section(.None, .None, 1, "29 grudnia - 4 stycznia", jan)
 }

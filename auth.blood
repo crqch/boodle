@@ -1,0 +1,679 @@
+namespace boodle.auth
+
+pub const DESKTOP_FILE_NAME: str = "boodle-auth.desktop"
+pub const PRIMARY_SCHEME: str = "boodle"
+pub const FALLBACK_SCHEME: str = "moodlemobile"
+
+const MAX_CALLBACK_BYTES: u64 = 16 * 1024
+
+
+pub struct CallbackListener {
+    path: str
+    listener: std.os.Fd
+    has_inode: bool
+    dev: u64
+    inode: u64
+    inode_hi: u64
+}
+
+pub fn format_desktop_entry(exe_path: str) -> str {
+    let formatted_exe = format_exec_token(exe_path)
+    let out = "[Desktop Entry]\nType=Application\nName=Boodle\nComment=Moodle terminal client sign-in handler\nExec="
+    out.push(formatted_exe)
+    out.push(" auth-callback %u\nTerminal=false\nNoDisplay=true\nStartupNotify=false\nMimeType=x-scheme-handler/")
+    out.push(PRIMARY_SCHEME)
+    out.push(";x-scheme-handler/")
+    out.push(FALLBACK_SCHEME)
+    out.push(";\n")
+    out
+}
+
+priv fn is_simple_exec_char(ch: u32) -> bool {
+    if ch <= 32u32 {
+        return false
+    }
+    if ch == 34u32 || ch == 39u32 || ch == 92u32 || ch == 36u32 || ch == 96u32
+        || ch == 59u32 || ch == 38u32 || ch == 124u32 || ch == 60u32 || ch == 62u32
+        || ch == 40u32 || ch == 41u32 || ch == 42u32 || ch == 63u32 || ch == 126u32
+        || ch == 61u32 || ch == 37u32
+    {
+        return false
+    }
+    true
+}
+
+priv fn format_exec_token(exe_path: str) -> str {
+    let simple = !exe_path.is_empty()
+    if simple {
+        for ch in exe_path.chars() {
+            if !is_simple_exec_char(ch) {
+                simple = false
+                break
+            }
+        }
+    }
+    if simple {
+        return exe_path.clone()
+    }
+    let escaped = "\""
+    for ch in exe_path.chars() {
+        if ch == 92u32 || ch == 34u32 || ch == 96u32 || ch == 36u32 {
+            escaped.push("\\")
+            std.text.push_scalar(mut escaped, ch)
+        } else if ch == 37u32 {
+            escaped.push("%%")
+        } else {
+            std.text.push_scalar(mut escaped, ch)
+        }
+    }
+    escaped.push("\"")
+    escaped
+}
+
+pub fn ensure_scheme_handler_registered() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { boodle.error.Error } {
+    let raw_exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        err => fail boodle.error.Error.Auth("could not locate boodle executable: ${io_message(err)}")
+    }
+    let resolved: Option<str> = try {
+        .Some(std.path.resolve(raw_exe)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let exe_path = resolved ?? raw_exe
+
+    let apps_dir = match boodle.paths.applications_dir() {
+        .Some(dir) => dir,
+        .None => fail boodle.error.Error.Auth("could not resolve XDG applications directory")
+    }
+    let desktop_path = std.path.join(apps_dir, DESKTOP_FILE_NAME)
+    let content = format_desktop_entry(exe_path)
+
+    let existing: Option<str> = try {
+        .Some(std.sys.Fs.read_text(desktop_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    let needs_write = match existing {
+        .Some(text) => text != content,
+        .None => true
+    }
+    if needs_write {
+        try {
+            boodle.paths.write_atomic(desktop_path, content, false)?
+        } catch {
+            err => fail boodle.error.Error.Auth("could not write desktop handler $desktop_path: ${io_message(err)}")
+        }
+    }
+
+    let primary_mime = "x-scheme-handler/${PRIMARY_SCHEME}"
+    set_default_handler(primary_mime, DESKTOP_FILE_NAME)?
+
+    let fallback_mime = "x-scheme-handler/${FALLBACK_SCHEME}"
+    let current_fallback = query_default_handler(fallback_mime)
+    let should_set_fallback = match current_fallback {
+        .None => true,
+        .Some(handler) => handler == DESKTOP_FILE_NAME
+    }
+    if should_set_fallback {
+        let _ = try {
+            set_default_handler(fallback_mime, DESKTOP_FILE_NAME)?
+            true
+        } catch {
+            boodle.error.Error.Auth(_) => false,
+            _ => ?
+        }
+    }
+
+    let cmd = std.sys.command("update-desktop-database")
+    std.sys.arg(mut cmd, apps_dir)
+    let _ = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    match query_default_handler(primary_mime) {
+        .Some(handler) => {
+            if handler != DESKTOP_FILE_NAME {
+                fail boodle.error.Error.Auth("$primary_mime is handled by '$handler' instead of $DESKTOP_FILE_NAME")
+            }
+        }
+        .None => fail boodle.error.Error.Auth("could not verify $primary_mime desktop handler registration")
+    }
+}
+
+priv fn set_default_handler(mime: str, desktop_file: str) -> () needs { std.sys.Process } fails { boodle.error.Error } {
+    let xdg_out = run_command("xdg-mime", ["default", desktop_file.clone(), mime.clone()])
+    match xdg_out {
+        .Some(out) => {
+            if exit_ok(out.status) {
+                return
+            }
+            let detail = out.stderr.trim()
+            match run_command("gio", ["mime", mime.clone(), desktop_file.clone()]) {
+                .Some(gio_out) => {
+                    if exit_ok(gio_out.status) {
+                        return
+                    }
+                }
+                .None => {}
+            }
+            fail boodle.error.Error.Auth("xdg-mime failed to register $mime: $detail")
+        }
+        .None => {}
+    }
+    match run_command("gio", ["mime", mime.clone(), desktop_file.clone()]) {
+        .Some(out) => {
+            if exit_ok(out.status) {
+                return
+            }
+            fail boodle.error.Error.Auth("gio mime failed for $mime: ${out.stderr.trim()}")
+        }
+        .None => fail boodle.error.Error.Auth("neither xdg-mime nor gio is available to register $mime")
+    }
+}
+
+priv fn query_default_handler(mime: str) -> Option<str> needs { std.sys.Process } {
+    match run_command("xdg-mime", ["query", "default", mime.clone()]) {
+        .Some(out) => {
+            if exit_ok(out.status) {
+                let value = out.stdout.trim()
+                if !value.is_empty() {
+                    return .Some(value.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    match run_command("gio", ["mime", mime.clone()]) {
+        .Some(out) => {
+            if exit_ok(out.status) {
+                for line in out.stdout.lines() {
+                    let parts = line.split(":")
+                    if parts.len() >= 2 {
+                        let candidate = parts[1].trim()
+                        if candidate.ends_with(".desktop") {
+                            return .Some(candidate.clone())
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn run_command(program: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        _ => false
+    }
+}
+
+pub fn CallbackListener.bind() -> CallbackListener needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { boodle.error.Error } {
+    let path = match boodle.paths.auth_socket_path() {
+        .Some(p) => p,
+        .None => fail boodle.error.Error.Auth("could not resolve boodle auth socket path (set XDG_RUNTIME_DIR, XDG_DATA_HOME, or HOME)")
+    }
+    CallbackListener.bind_at(path)?
+}
+
+pub fn CallbackListener.bind_at(path: str) -> CallbackListener needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { boodle.error.Error } {
+    let parent = std.path.parent(path) ?? "."
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        err => fail boodle.error.Error.Auth("could not create auth socket directory $parent: ${io_message(err)}")
+    }
+    chmod_path_quiet(parent, "700")
+
+    let existed: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail boodle.error.Error.Auth("could not inspect auth socket $path: ${io_message(err)}")
+    }
+    if existed {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            err => fail boodle.error.Error.Auth("could not remove stale auth socket $path: ${io_message(err)}")
+        }
+    }
+
+    let listener = try {
+        std.os.unix_listen(path, 128)?
+    } catch {
+        err => fail boodle.error.Error.Auth("could not bind auth socket $path: ${std.os.Errno.message(err)}")
+    }
+
+    let chmod_failed: Option<boodle.error.Error> = try {
+        chmod_path(path, "600")?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match chmod_failed {
+        .Some(err) => {
+            std.os.close_quiet(move listener)
+            fail err
+        }
+        .None => {}
+    }
+
+    let nonblock_err: Option<std.os.Errno> = try {
+        std.os.set_nonblocking(listener)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match nonblock_err {
+        .Some(err) => {
+            std.os.close_quiet(move listener)
+            fail boodle.error.Error.Auth("could not configure auth socket $path: ${std.os.Errno.message(err)}")
+        }
+        .None => {}
+    }
+
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        err => .Err(err)
+    }
+    let has_inode = false
+    let dev: u64 = 0
+    let inode: u64 = 0
+    let inode_hi: u64 = 0
+    match stat_res {
+        .Ok(stat) => {
+            has_inode = true
+            dev = stat.dev
+            inode = stat.inode
+            inode_hi = stat.inode_hi
+        }
+        .Err(_) => {}
+    }
+
+    CallbackListener {
+        path: path.clone(),
+        listener: listener,
+        has_inode: has_inode,
+        dev: dev,
+        inode: inode,
+        inode_hi: inode_hi,
+    }
+}
+
+pub fn close_listener(move listener: CallbackListener) needs { std.sys.Fs, std.os.Libc } {
+    let CallbackListener { path, listener: fd, has_inode, dev, inode, inode_hi } = move listener
+    let should_remove = false
+    if has_inode {
+        let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(path)?)
+        } catch {
+            err => .Err(err)
+        }
+        match stat_res {
+            .Ok(stat) => {
+                if stat.dev == dev && stat.inode == inode && stat.inode_hi == inode_hi {
+                    should_remove = true
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    std.os.close_quiet(move fd)
+    if should_remove {
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+pub fn CallbackListener.wait_for_callback(
+    listener: CallbackListener,
+    timeout: std.time.Duration,
+) -> str needs { std.os.Libc, std.sys.Clock } fails { boodle.error.Error } {
+    let timeout_ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 0 }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.os.unix_accept(listener.listener)?)
+        } catch {
+            err => {
+                let code = err.code
+                if code == std.os.EAGAIN || code == std.os.EINTR {
+                    .None
+                } else {
+                    fail boodle.error.Error.Auth("callback listener failed: ${std.os.Errno.message(err)}")
+                }
+            }
+        }
+        let .Some(client) = accepted else {
+            if std.sys.Clock.now() >= deadline {
+                fail boodle.error.Error.Auth("timed out waiting for browser sign-in callback")
+            }
+            std.time.sleep(std.time.millis(20))
+            continue
+        }
+        match handle_callback_client(move client) {
+            .Some(url) => return url,
+            .None => {}
+        }
+    }
+}
+
+priv fn handle_callback_client(move client: std.os.Fd) -> Option<str> needs { std.os.Libc } {
+    defer std.os.close_quiet(move client)
+    match read_line_from_fd(client, MAX_CALLBACK_BYTES) {
+        .Err(err) => {
+            reply_client(client, "ERR: failed to read payload: ${std.os.Errno.message(err)}\n")
+            .None
+        }
+        .Ok(line) => {
+            if line.is_empty() {
+                reply_client(client, "ERR: empty callback payload\n")
+                return .None
+            }
+            let valid = try {
+                let _ = boodle.moodle.parse_token_input(line)?
+                true
+            } catch {
+                boodle.error.Error.InvalidToken(_)
+                | boodle.error.Error.InvalidUrl(_)
+                | boodle.error.Error.Http(_)
+                | boodle.error.Error.Api { .. }
+                | boodle.error.Error.Decode(_)
+                | boodle.error.Error.Io(_)
+                | boodle.error.Error.Auth(_)
+                | boodle.error.Error.Usage(_) => false
+            }
+            if valid {
+                reply_client(client, "OK\n")
+                .Some(line)
+            } else {
+                reply_client(client, "ERR: invalid callback token\n")
+                .None
+            }
+        }
+    }
+}
+
+priv fn reply_client(client: std.os.Fd, text: str) needs { std.os.Libc } {
+    let _ = try {
+        std.os.write_all(client, text)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn read_line_from_fd(fd: std.os.Fd, max_bytes: u64) -> Result<str, std.os.Errno> needs { std.os.Libc } {
+    let rx = std.bytes.Bytes.with_capacity(max_bytes)
+    let done = false
+    let read_err: Option<std.os.Errno> = .None
+    while !done && rx.len() < max_bytes {
+        let got: Result<u64, std.os.Errno> = try {
+            .Ok(std.bytes.Bytes.read_from_borrowed_fd_upto(mut rx, fd.borrow(), max_bytes - rx.len())?)
+        } catch {
+            err => .Err(err)
+        }
+        match got {
+            .Ok(0) => done = true,
+            .Ok(_) => {
+                let nl = std.bytes.find_byte(rx, 0, rx.len(), '\n')
+                if nl < rx.len() {
+                    done = true
+                }
+            }
+            .Err(err) => {
+                read_err = .Some(err)
+                done = true
+            }
+        }
+    }
+    match read_err {
+        .Some(err) => .Err(err),
+        .None => {
+            let data = rx.view_of()
+            let nl = std.bytes.find_byte(data, 0, data.len(), '\n')
+            let line = std.text.from_utf8_lossy(data[0..nl]).trim().clone()
+            .Ok(line)
+        }
+    }
+}
+
+pub fn send_callback(callback_url: str) -> () needs { std.sys.Env, std.os.Libc } fails { boodle.error.Error } {
+    let path = match boodle.paths.auth_socket_path() {
+        .Some(p) => p,
+        .None => fail boodle.error.Error.Auth("could not resolve boodle auth socket path (set XDG_RUNTIME_DIR, XDG_DATA_HOME, or HOME)")
+    }
+    send_callback_to(path, callback_url)?
+}
+
+pub fn send_callback_to(path: str, callback_url: str) -> () needs { std.os.Libc } fails { boodle.error.Error } {
+    let trimmed = callback_url.trim()
+    if trimmed.is_empty() {
+        fail boodle.error.Error.Auth("callback URL cannot be empty")
+    }
+    if trimmed.contains("\r") || trimmed.contains("\n") {
+        fail boodle.error.Error.Auth("callback URL contains invalid newline characters")
+    }
+    let valid: Result<(), boodle.error.Error> = try {
+        let _ = boodle.moodle.parse_token_input(trimmed)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match valid {
+        .Err(err) => fail boodle.error.Error.Auth("invalid callback URL: ${boodle.error.message(err)}"),
+        .Ok(_) => {}
+    }
+
+    let stream = try {
+        std.os.unix_connect(path)?
+    } catch {
+        err => {
+            let code = err.code
+            if code == std.os.ENOENT || code == std.os.ECONNREFUSED {
+                fail boodle.error.Error.Auth("no active `boodle auth` session is waiting for a sign-in callback (run `boodle auth <url>` first)")
+            } else {
+                fail boodle.error.Error.Auth("could not connect to boodle auth socket $path: ${std.os.Errno.message(err)}")
+            }
+        }
+    }
+    defer std.os.close_quiet(move stream)
+
+    let payload = "$trimmed\n"
+    let write_err: Option<std.os.Errno> = try {
+        std.os.write_all(stream, payload)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match write_err {
+        .Some(err) => fail boodle.error.Error.Auth("failed to send callback URL: ${std.os.Errno.message(err)}"),
+        .None => {}
+    }
+    let _ = try {
+        std.os.shutdown_write(stream)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    match read_line_from_fd(stream, 4096) {
+        .Ok(reply) => {
+            if reply.starts_with("OK") {
+                ()
+            } else if reply.is_empty() {
+                fail boodle.error.Error.Auth("`boodle auth` closed the callback connection without acknowledging")
+            } else {
+                fail boodle.error.Error.Auth(reply)
+            }
+        }
+        .Err(err) => fail boodle.error.Error.Auth("failed to read acknowledgement from `boodle auth`: ${std.os.Errno.message(err)}")
+    }
+}
+
+priv fn chmod_path(path: str, mode: str) -> () needs { std.sys.Process } fails { boodle.error.Error } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => fail boodle.error.Error.Auth("could not run chmod for $path: ${io_message(err)}")
+    }
+    if !exit_ok(out.status) {
+        fail boodle.error.Error.Auth("could not set permissions on $path: ${out.stderr.trim()}")
+    }
+}
+
+priv fn chmod_path_quiet(path: str, mode: str) needs { std.sys.Process } {
+    let _ = try {
+        chmod_path(path, mode)?
+        true
+    } catch {
+        boodle.error.Error.Auth(_)
+        | boodle.error.Error.InvalidUrl(_)
+        | boodle.error.Error.InvalidToken(_)
+        | boodle.error.Error.Http(_)
+        | boodle.error.Error.Api { .. }
+        | boodle.error.Error.Decode(_)
+        | boodle.error.Error.Io(_)
+        | boodle.error.Error.Usage(_) => false
+    }
+}
+
+priv fn io_message(err: std.sys.IoError) -> str {
+    std.sys.IoKind.message(err.kind)
+}
+
+test "format_desktop_entry_quotes_special_paths" {
+    let simple = format_desktop_entry("/home/mi/.cargo/bin/boodle")
+    assert simple.contains("Exec=/home/mi/.cargo/bin/boodle auth-callback %u\n")
+    assert simple.contains("MimeType=x-scheme-handler/boodle;x-scheme-handler/moodlemobile;\n")
+    assert simple.contains("Name=Boodle\n")
+    let spaced = format_desktop_entry("/tmp/my apps/boodle$$bin")
+    assert spaced.contains("Exec=\"/tmp/my apps/boodle\\$$bin\" auth-callback %u\n")
+}
+
+test "callback listener accepts valid token and rejects invalid payloads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("boodle-auth")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "boodle/auth-callback.sock")
+        let parent = std.path.parent(sock_path) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(std.path.join(parent, "stale"), [1u8, 2u8])?
+        // Pre-create a stale socket path to confirm bind_at cleans it up.
+        let stale_fd = std.os.unix_listen(sock_path, 1)?
+        std.os.close_quiet(move stale_fd)
+
+        let listener = CallbackListener.bind_at(sock_path)?
+        defer close_listener(move listener)
+        let stat = std.sys.Fs.lstat(sock_path)?
+        assert (stat.mode & 0o777) == 0o600
+
+        let bad = std.os.unix_connect(sock_path)?
+        defer std.os.close_quiet(move bad)
+        let bad_payload = "not a valid token url\n"
+        std.os.write_all(bad, bad_payload)?
+
+        let raw = std.bytes.of_str("sig:::valid_ws_token")
+        let encoded = std.enc.base64_str(raw.view_of(), .Standard)
+        let valid_url = "boodle://token=${encoded}"
+        let good = std.os.unix_connect(sock_path)?
+        defer std.os.close_quiet(move good)
+        std.os.write_all(good, "${valid_url}\n")?
+
+        let received = listener.wait_for_callback(std.time.seconds(5))?
+        assert received == valid_url
+        let reply = read_line_from_fd(good, 64)?
+        assert reply == "OK"
+    }
+}
+
+test "callback listener times out and closes its socket" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("boodle-auth")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "auth-callback.sock")
+        let listener = CallbackListener.bind_at(sock_path)?
+        let err: Result<str, boodle.error.Error> = try {
+            .Ok(listener.wait_for_callback(std.time.millis(60))?)
+        } catch {
+            e => .Err(e)
+        }
+        close_listener(move listener)
+        assert err is .Err(_)
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+test "closing an old listener does not remove a newer socket" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("boodle-auth")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "auth-callback.sock")
+        let first = CallbackListener.bind_at(sock_path)?
+        let second_res: Result<CallbackListener, boodle.error.Error> = try {
+            .Ok(CallbackListener.bind_at(sock_path)?)
+        } catch {
+            err => .Err(err)
+        }
+        match second_res {
+            .Ok(second) => {
+                defer close_listener(move second)
+                close_listener(move first)
+                assert std.sys.Fs.exists(sock_path)?
+            }
+            .Err(err) => {
+                close_listener(move first)
+                fail err
+            }
+        }
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+test "send_callback_to_reports_missing_listener" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("boodle-auth")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "missing.sock")
+        let raw = std.bytes.of_str("sig:::tok")
+        let encoded = std.enc.base64_str(raw.view_of(), .Standard)
+        let valid_url = "boodle://token=${encoded}"
+        let err: Result<(), boodle.error.Error> = try {
+            send_callback_to(sock_path, valid_url)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        assert err is .Err(_)
+        match err {
+            .Err(e) => assert boodle.error.message(e).contains("no active `boodle auth` session"),
+            .Ok(_) => assert false
+        }
+    }
+}

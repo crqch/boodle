@@ -29,15 +29,21 @@ test "tui keys move selection, fold sections, and return to courses" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
         let app = demo_app()
         let empty: [u8] = []
+        assert app.visible_courses().len() == 2
+        assert app.outline_len() == 3
         assert on_event(mut app, key_ev(terminal.KEY_DOWN, 0), empty) is tui.Action.Redraw
-        assert app.selected_course == 1
+        assert app.active_course_id == .Some(102)
         assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
         assert app.focus_content
         let before = app.outline_len()
-        assert before > 0
-        assert on_event(mut app, key_ev('z', 0), empty) is tui.Action.Redraw
-        assert app.outline_len() < before
+        assert before == 2
+        assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
+        assert app.outline_len() > before
+        assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
+        assert app.outline_len() == before
         assert on_event(mut app, key_ev('Z', 0), empty) is tui.Action.Redraw
+        assert app.outline_len() > before
+        assert on_event(mut app, key_ev('z', 0), empty) is tui.Action.Redraw
         assert app.outline_len() == before
         assert on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty) is tui.Action.Redraw
         assert !app.focus_content
@@ -48,6 +54,7 @@ test "tui opens page module detail and returns to outline" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
         let app = demo_app()
         let empty: [u8] = []
+        let _ = on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty)
         let _ = on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty)
         let _ = on_event(mut app, key_ev('j', 0), empty)
         let _ = on_event(mut app, key_ev('j', 0), empty)
@@ -61,23 +68,23 @@ test "tui opens page module detail and returns to outline" {
     }
 }
 
-test "tui search filters courses and escape clears" {
+test "tui search filters courses including collapsed groups and escape clears" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
         let app = demo_app()
         let empty: [u8] = []
         let _ = on_event(mut app, key_ev('/', 0), empty)
         assert app.filter_active
-        for ch in "operating".chars() {
+        for ch in "functional".chars() {
             let _ = on_event(mut app, key_ev(ch, 0), empty)
         }
         let visible = app.visible_courses()
         assert visible.len() == 1
-        assert visible[0].id == 102
-        assert app.active_course_id == .Some(102)
+        assert visible[0].id == 103
+        assert app.active_course_id == .Some(103)
         let _ = on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty)
         assert !app.filter_active
         assert app.filter_query == ""
-        assert app.visible_courses().len() == 4
+        assert app.visible_courses().len() == 2
     }
 }
 
@@ -85,6 +92,7 @@ test "tui opens forum thread and assignment views in demo" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
         let app = demo_app()
         let empty: [u8] = []
+        let _ = on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty)
         let _ = on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty)
         let _ = on_event(mut app, key_ev('j', 0), empty)
         assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
@@ -97,12 +105,81 @@ test "tui opens forum thread and assignment views in demo" {
         let _ = on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty)
         let _ = on_event(mut app, key_ev(terminal.KEY_ESCAPE, 0), empty)
         assert app.view is .Outline
-        for _i in 0..8u64 {
-            let _ = on_event(mut app, key_ev('j', 0), empty)
-        }
+        app.selected_row = 4
+        assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
+        let _ = on_event(mut app, key_ev('j', 0), empty)
+        let _ = on_event(mut app, key_ev('j', 0), empty)
         assert on_event(mut app, key_ev(terminal.KEY_ENTER, 0), empty) is tui.Action.Redraw
         assert app.view is .Assignment
         let _ = ta.draw() { v => draw_app(mut app, mut v) }
         assert ta.contains("Lab 2 — Weighted Interval Scheduling")
+    }
+}
+
+test "tui deadline jump opens assignment even when section is collapsed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let app = demo_app()
+        app.load_deadlines()
+        assert app.deadlines_items.len() >= 2
+        let idx: u64 = 0
+        for i in 0..app.deadlines_items.len() {
+            if app.deadlines_items[i].cmid == 10122 {
+                idx = i
+            }
+        }
+        app.open_deadline_item(idx)
+        assert app.view is .Assignment
+        match app.assign_module {
+            .Some(module) => assert module.id == 10122,
+            .None => assert false
+        }
+    }
+}
+
+test "tui keyboard expands and collapses year groups" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let app = demo_app()
+        let rows = app.sidebar_rows()
+        let group_row: u64 = 0
+        let collapsed_group = false
+        for i in 0..rows.len() {
+            match rows[i] {
+                .Group { collapsed, .. } => {
+                    if collapsed {
+                        group_row = i
+                        collapsed_group = true
+                        break
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert collapsed_group
+        let before = rows.len()
+        app.selected_course = group_row
+        let empty: [u8] = []
+        assert on_event(mut app, key_ev(' ', 0), empty) is tui.Action.Redraw
+        assert app.sidebar_rows().len() > before
+        app.selected_course = group_row
+        assert on_event(mut app, key_ev(' ', 0), empty) is tui.Action.Redraw
+        assert app.sidebar_rows().len() == before
+    }
+}
+
+test "tui link picker marks and downloads file links" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let app = demo_app()
+        let links: Vec<boodle.model.TextLink> = [
+            boodle.model.TextLink { label: "Slides", url: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/1/slides.pdf" },
+            boodle.model.TextLink { label: "Docs", url: "https://example.org/docs" },
+        ]
+        app.open_links(101, "General", links)
+        assert app.show_links
+        let empty: [u8] = []
+        let _ = on_event(mut app, key_ev(' ', 0), empty)
+        assert app.links_marked.contains(0)
+        let _ = on_event(mut app, key_ev('d', 0), empty)
+        assert !app.show_links
+        assert app.status.contains("Demo mode")
     }
 }

@@ -44,26 +44,22 @@ priv fn printable(code: u32, mods: u8) -> bool {
 
 priv fn open_link_idx(mut app: App, idx: u64) needs { std.sys.Process } {
     if idx < app.links.len() {
-        let url = app.links[idx].url.clone()
-        if boodle.downloads.open_with_xdg(url.clone()) {
-            app.status = "Opened $url"
-        } else {
-            app.status = "xdg-open failed for $url"
-        }
+        let link = app.links[idx].clone()
         app.show_links = false
+        app.open_external_url(link.url, link.label)
     }
 }
 
 priv fn move_course(mut app: App, delta: i64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let visible = app.visible_courses()
-    if visible.len() == 0 {
+    let rows = app.sidebar_rows()
+    if rows.len() == 0 {
         return
     }
     let next = app.selected_course.to_i64() + delta
-    if next < 0 || next >= visible.len().to_i64() {
+    if next < 0 || next >= rows.len().to_i64() {
         return
     }
-    app.select_course_index(next.to_u64())
+    app.select_sidebar_index(next.to_u64())
     app.load_sections_for_active()
 }
 
@@ -74,23 +70,33 @@ pub fn on_msg(
     match msg {
         .None => tui.Action.None
         .CourseClick(id) => {
-            let visible = app.visible_courses()
-            for i in 0..visible.len() {
-                if visible[i].id == id {
-                    app.select_course_index(i)
-                    app.focus_content = true
-                    app.load_sections_for_active()
-                    break
+            let rows = app.sidebar_rows()
+            for i in 0..rows.len() {
+                match rows[i] {
+                    .Course { id: cid, .. } => {
+                        if cid == id {
+                            app.select_sidebar_index(i)
+                            app.focus_content = true
+                            app.load_sections_for_active()
+                            break
+                        }
+                    }
+                    _ => {}
                 }
             }
             tui.Action.Redraw
         }
         .GroupClick(idx) => {
-            let groups = app.grouped_courses()
-            if idx < groups.len() {
-                let label = groups[idx].label.clone()
-                app.toggle_year(label)
-                app.load_sections_for_active()
+            let rows = app.sidebar_rows()
+            if idx < rows.len() {
+                match rows[idx] {
+                    .Group { label, .. } => {
+                        app.selected_course = idx
+                        app.toggle_year(label)
+                        app.load_sections_for_active()
+                    }
+                    _ => {}
+                }
             }
             tui.Action.Redraw
         }
@@ -98,11 +104,15 @@ pub fn on_msg(
             let rows = app.outline_rows()
             for i in 0..rows.len() {
                 match rows[i] {
-                    .Section { section_id, .. } => {
+                    .Section { section_id, name, summary, module_count, .. } => {
                         if section_id == id {
                             app.selected_row = i
                             app.focus_content = true
-                            app.toggle_section(id)
+                            if module_count == 0 && !summary.trim().is_empty() {
+                                app.preview_section(section_id, name.clone(), summary.clone())
+                            } else {
+                                app.toggle_section(id)
+                            }
                             break
                         }
                     }
@@ -162,7 +172,7 @@ pub fn on_msg(
             tui.Action.Redraw
         }
         .SettingsClick(idx) => {
-            if idx < 3 {
+            if idx < 4 {
                 app.settings_selected = idx
             }
             tui.Action.Redraw
@@ -270,7 +280,7 @@ priv fn handle_detail_key(
     }
     if tui.matches_chord(tui.chord('g', 0), ev) {
         let links = app.detail_links.clone()
-        app.open_links(links)
+        app.open_links(app.detail_section_id, app.detail_section_name.clone(), links)
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord('x', 0), ev) {
@@ -287,15 +297,16 @@ priv fn handle_detail_key(
     if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
         if file_count > 0 && app.detail_selected_file < file_count {
             let file = module.contents[app.detail_selected_file].clone()
+            let selected = app.detail_selected_file
             app.download_one(app.detail_section_id, app.detail_section_name.clone(), file, .Preferred)
+            if app.view is .TextPreview {
+                app.set_preview_module(module.clone(), selected)
+            }
         } else {
             match module.url {
                 .Some(url) if !url.is_empty() => {
-                    if boodle.downloads.open_with_xdg(url.clone()) {
-                        app.status = "Opened $url"
-                    } else {
-                        app.status = "xdg-open failed for $url"
-                    }
+                    let label = module.name.clone()
+                    app.open_single_link(app.detail_section_id, app.detail_section_name.clone(), url, label)
                 }
                 _ => app.status = "Nothing to open"
             }
@@ -315,13 +326,7 @@ priv fn handle_detail_key(
             app.download_one(app.detail_section_id, app.detail_section_name.clone(), file, .XdgOpen)
         } else {
             match module.url {
-                .Some(url) if !url.is_empty() => {
-                    if boodle.downloads.open_with_xdg(url.clone()) {
-                        app.status = "Opened $url"
-                    } else {
-                        app.status = "xdg-open failed for $url"
-                    }
-                }
+                .Some(url) if !url.is_empty() => app.open_external_url(url, module.name.clone()),
                 _ => {}
             }
         }
@@ -339,7 +344,19 @@ priv fn handle_preview_key(
 ) -> tui.Action needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let back = tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('h', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev)
     if back {
-        app.view = .Outline
+        if app.preview_module is .Some(module) {
+            let section_id = app.preview_section_id
+            let section_name = app.preview_section_name.clone()
+            let selected_file = app.preview_selected_file
+            app.detail_section_id = section_id
+            app.detail_section_name = section_name
+            app.detail_module = .Some(module.clone())
+            app.detail_scroll = 0
+            app.detail_selected_file = selected_file
+            app.view = .Detail
+        } else {
+            app.view = .Outline
+        }
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) || tui.matches_chord(tui.chord('k', 0), ev) {
@@ -360,9 +377,9 @@ priv fn handle_preview_key(
         app.preview_scroll += 10
         return tui.Action.Redraw
     }
-    if tui.matches_chord(tui.chord('g', 0), ev) {
+    if tui.matches_chord(tui.chord('g', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
         let links = boodle.moodle.extract_links(app.preview_content.clone())
-        app.open_links(links)
+        app.open_links(app.preview_section_id, app.preview_section_name.clone(), links)
         return tui.Action.Redraw
     }
     if app.preview_local_id != 0 {
@@ -454,7 +471,14 @@ priv fn handle_forum_list_key(
             text.push("\n")
         }
         let links = boodle.moodle.extract_links(text)
-        app.open_links(links)
+        app.open_links(app.forum_section_id, app.forum_section_name.clone(), links)
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('o', 0), ev) {
+        match module.url {
+            .Some(url) if !url.is_empty() => app.open_external_url(url, module.name.clone()),
+            _ => {}
+        }
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord('x', 0), ev) {
@@ -527,13 +551,24 @@ priv fn handle_forum_thread_key(
     }
     if tui.matches_chord(tui.chord('g', 0), ev) {
         let links = app.thread_links()
-        app.open_links(links)
+        app.open_links(app.forum_section_id, app.forum_section_name.clone(), links)
         return tui.Action.Redraw
     }
     if attachments.len() > 0 && app.thread_selected_attachment < attachments.len() {
         let file = attachments[app.thread_selected_attachment].clone()
         if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            let selected = app.thread_selected_attachment
             app.download_one(app.forum_section_id, app.forum_section_name.clone(), file, .Preferred)
+            if app.view is .TextPreview {
+                match app.forum_module {
+                    .Some(m) => {
+                        let synthetic = m.clone()
+                        synthetic.contents = attachments.clone()
+                        app.set_preview_module(synthetic, selected)
+                    }
+                    .None => {}
+                }
+            }
             return tui.Action.Redraw
         }
         if tui.matches_chord(tui.chord('d', 0), ev) {
@@ -609,7 +644,7 @@ priv fn handle_assignment_key(
             .None => module.description.clone() ?? ""
         }
         let links = boodle.moodle.extract_links(text)
-        app.open_links(links)
+        app.open_links(app.assign_section_id, app.assign_section_name.clone(), links)
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord('x', 0), ev) {
@@ -626,15 +661,18 @@ priv fn handle_assignment_key(
     if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
         if count > 0 && app.assign_selected_file < count {
             let file = files[app.assign_selected_file].clone()
+            let selected = app.assign_selected_file
+            let synthetic = module.clone()
+            synthetic.contents = files.clone()
             app.download_one(app.assign_section_id, app.assign_section_name.clone(), file, .Preferred)
+            if app.view is .TextPreview {
+                app.set_preview_module(synthetic, selected)
+            }
         } else {
             match module.url {
                 .Some(url) if !url.is_empty() => {
-                    if boodle.downloads.open_with_xdg(url.clone()) {
-                        app.status = "Opened $url"
-                    } else {
-                        app.status = "xdg-open failed for $url"
-                    }
+                    let label = module.name.clone()
+                    app.open_single_link(app.assign_section_id, app.assign_section_name.clone(), url, label)
                 }
                 _ => app.status = "Nothing to open"
             }
@@ -654,13 +692,7 @@ priv fn handle_assignment_key(
             app.download_one(app.assign_section_id, app.assign_section_name.clone(), file, .XdgOpen)
         } else {
             match module.url {
-                .Some(url) if !url.is_empty() => {
-                    if boodle.downloads.open_with_xdg(url.clone()) {
-                        app.status = "Opened $url"
-                    } else {
-                        app.status = "xdg-open failed for $url"
-                    }
-                }
+                .Some(url) if !url.is_empty() => app.open_external_url(url, module.name.clone()),
                 _ => {}
             }
         }
@@ -701,20 +733,62 @@ priv fn handle_outline_key(
             return tui.Action.Redraw
         }
         if up {
+            if app.selected_course == 0 {
+                app.filter_active = true
+                return tui.Action.Redraw
+            }
             move_course(mut app, -1)
             return tui.Action.Redraw
         }
+        if tui.matches_chord(tui.chord(' ', 0), ev) {
+            let rows = app.sidebar_rows()
+            if app.selected_course < rows.len() {
+                match rows[app.selected_course] {
+                    .Group { label, .. } => {
+                        app.toggle_year(label)
+                        app.load_sections_for_active()
+                    }
+                    _ => {}
+                }
+            }
+            return tui.Action.Redraw
+        }
         if enter {
-            app.focus_content = true
-            app.selected_row = 0
+            let rows = app.sidebar_rows()
+            if app.selected_course < rows.len() {
+                match rows[app.selected_course] {
+                    .Group { label, .. } => {
+                        app.toggle_year(label)
+                        app.load_sections_for_active()
+                    }
+                    .Course { id, .. } => {
+                        if app.active_course_id != .Some(id) {
+                            app.set_active_course(id)
+                        }
+                        app.focus_content = true
+                        app.selected_row = 0
+                        app.load_sections_for_active()
+                    }
+                }
+            }
             return tui.Action.Redraw
         }
         if tui.matches_chord(tui.chord('z', 0), ev) {
-            app.collapse_all()
+            app.collapse_all_years()
             return tui.Action.Redraw
         }
         if tui.matches_chord(tui.chord('Z', 0), ev) {
-            app.expand_all()
+            app.expand_all_years()
+            return tui.Action.Redraw
+        }
+        if back {
+            if !app.filter_query.is_empty() {
+                app.filter_query = ""
+                app.select_first_course_row()
+                app.load_sections_for_active()
+            } else {
+                app.focus_content = false
+            }
             return tui.Action.Redraw
         }
         return tui.Action.None
@@ -761,6 +835,11 @@ priv fn handle_outline_key(
         return tui.Action.Redraw
     }
     if back {
+        if app.focus_content && !app.filter_query.is_empty() {
+            app.filter_query = ""
+            app.clamp_selections()
+            return tui.Action.Redraw
+        }
         app.focus_content = false
         return tui.Action.Redraw
     }
@@ -799,13 +878,19 @@ priv fn handle_outline_key(
     }
     if tui.matches_chord(tui.chord('g', 0), ev) {
         let links: Vec<boodle.model.TextLink> = []
+        let section_id: u64 = 0
+        let section_name = ""
         if count > 0 && app.selected_row < count {
             match rows[app.selected_row] {
-                .Section { summary, .. } => {
+                .Section { section_id: sid, name, summary, .. } => {
+                    section_id = sid
+                    section_name = name.clone()
                     let found = boodle.moodle.extract_links(summary)
                     for l in move found { links.push(l) }
                 }
-                .Module { module, .. } => {
+                .Module { section_id: sid, section_name: sname, module, .. } => {
+                    section_id = sid
+                    section_name = sname.clone()
                     let text = module_text(module.clone())
                     let found = boodle.moodle.extract_links(text)
                     for l in move found { links.push(l) }
@@ -816,22 +901,24 @@ priv fn handle_outline_key(
                         }
                     }
                 }
-                .Local { .. } => {}
+                .Local { section_id: sid, entry, .. } => {
+                    section_id = sid
+                    section_name = entry.name.clone()
+                }
             }
         }
-        app.open_links(links)
+        app.open_links(section_id, section_name, links)
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord('d', 0), ev) || tui.matches_chord(tui.chord('D', 0), ev) {
-        let all = tui.matches_chord(tui.chord('D', 0), ev)
         if count > 0 && app.selected_row < count {
             match rows[app.selected_row] {
                 .Module { section_id, section_name, module, .. } => {
-                    if all {
-                        app.download_batch(section_name.clone(), module.contents.clone(), module.name.clone())
-                    } else if module.contents.len() > 0 {
+                    if module.contents.len() == 1 {
                         let file = module.contents[0].clone()
                         app.download_one(section_id, section_name.clone(), file, .None)
+                    } else if module.contents.len() > 1 {
+                        app.download_batch(section_name.clone(), module.contents.clone(), module.name.clone())
                     } else {
                         app.status = "No files in ${module.name}"
                     }
@@ -863,13 +950,7 @@ priv fn handle_outline_key(
                         app.download_one(section_id, section_name.clone(), file, .XdgOpen)
                     } else {
                         match module.url {
-                            .Some(url) if !url.is_empty() => {
-                                if boodle.downloads.open_with_xdg(url.clone()) {
-                                    app.status = "Opened $url"
-                                } else {
-                                    app.status = "xdg-open failed for $url"
-                                }
-                            }
+                            .Some(url) if !url.is_empty() => app.open_external_url(url, module.name.clone()),
                             _ => app.status = "Nothing to open"
                         }
                     }
@@ -910,7 +991,7 @@ priv fn handle_outline_key(
     if tui.matches_chord(tui.chord('v', 0), ev) {
         if count > 0 && app.selected_row < count {
             match rows[app.selected_row] {
-                .Local { section_id, section_name, entry, .. } => app.preview_local(section_id, section_name, entry),
+                .Local { section_id, section_name, entry, .. } => app.preview_or_open_local_file(section_id, section_name, entry),
                 _ => {}
             }
         }
@@ -948,35 +1029,70 @@ priv fn handle_filter_key(
     if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
         app.filter_active = false
         app.filter_query = ""
-        app.selected_course = 0
-        app.sync_selection()
-        app.load_sections_for_active()
+        if app.focus_content {
+            app.clamp_selections()
+        } else {
+            app.select_first_course_row()
+            app.load_sections_for_active()
+        }
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
         app.filter_active = false
+        if !app.focus_content {
+            app.select_first_course_row()
+            app.load_sections_for_active()
+        }
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) {
         app.filter_query = pop_char(app.filter_query)
-        app.selected_course = 0
-        app.sync_selection()
-        app.load_sections_for_active()
+        if app.focus_content {
+            app.clamp_selections()
+        } else {
+            app.select_first_course_row()
+            app.load_sections_for_active()
+        }
+        return tui.Action.Redraw
+    }
+    if (mods & terminal.MOD_CTRL) != 0 && (code == 'u' || code == 'U') {
+        app.filter_query = ""
+        if app.focus_content { app.clamp_selections() } else {
+            app.select_first_course_row()
+            app.load_sections_for_active()
+        }
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
-        move_course(mut app, 1)
+        if app.focus_content {
+            app.filter_active = false
+            if app.selected_row + 1 < app.outline_len() {
+                app.selected_row += 1
+            }
+        } else {
+            move_course(mut app, 1)
+        }
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
-        move_course(mut app, -1)
+        if app.focus_content {
+            app.filter_active = false
+            if app.selected_row > 0 {
+                app.selected_row -= 1
+            }
+        } else {
+            move_course(mut app, -1)
+        }
         return tui.Action.Redraw
     }
     if printable(code, mods) {
         std.text.push_scalar(mut app.filter_query, code)
-        app.selected_course = 0
-        app.sync_selection()
-        app.load_sections_for_active()
+        if app.focus_content {
+            app.clamp_selections()
+        } else {
+            app.select_first_course_row()
+            app.load_sections_for_active()
+        }
         return tui.Action.Redraw
     }
     tui.Action.None
@@ -996,7 +1112,19 @@ priv fn handle_settings_key(
         }
         if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
             let trimmed = app.settings_input.trim().clone()
-            app.config.download_dir = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+            if app.settings_selected == 3 {
+                match app.active_course_id {
+                    .Some(cid) => {
+                        let value: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+                        boodle.config.set_course_download_dir(mut app.config, cid, value)
+                        app.settings_status = "Saved to config.json"
+                    }
+                    .None => app.settings_status = "Select a course first to set a per-course directory"
+                }
+            } else {
+                app.config.download_dir = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+                app.settings_status = "Saved to config.json"
+            }
             app.settings_editing = false
             app.save_config()
             return tui.Action.Redraw
@@ -1026,7 +1154,7 @@ priv fn handle_settings_key(
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) || tui.matches_chord(tui.chord('j', 0), ev) {
-        if app.settings_selected + 1 < 3 {
+        if app.settings_selected + 1 < 4 {
             app.settings_selected += 1
         }
         return tui.Action.Redraw
@@ -1043,6 +1171,18 @@ priv fn handle_settings_key(
         if app.settings_selected == 2 {
             app.settings_editing = true
             app.settings_input = boodle.config.display_download_dir(app.config)
+            app.settings_status = "Edit app default path (leave empty for system default), Enter to save"
+        } else if app.settings_selected == 3 {
+            match app.active_course_id {
+                .Some(cid) => {
+                    app.settings_editing = true
+                    app.settings_input = boodle.config.course_download_dir_input(app.config, cid) ?? ""
+                    app.settings_status = "Edit course path (leave empty to inherit app default), Enter to save"
+                }
+                .None => {
+                    app.settings_status = "Select a course first to set a per-course directory"
+                }
+            }
         } else {
             app.cycle_setting(1)
         }
@@ -1103,6 +1243,13 @@ priv fn handle_modal_key(
         return handle_settings_key(mut app, ev, code, mods)
     }
     if app.show_links {
+        let section_id = app.links_section_id
+        let section_name = app.links_section_name.clone()
+        let count = app.links.len()
+        let open_link: Option<boodle.model.TextLink> = .None
+        let download_links: Vec<boodle.model.TextLink> = []
+        let notice: Option<str> = .None
+        let return_early = false
         if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord('g', 0), ev) {
             app.show_links = false
             return tui.Action.Redraw
@@ -1114,18 +1261,111 @@ priv fn handle_modal_key(
             return tui.Action.Redraw
         }
         if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) || tui.matches_chord(tui.chord('j', 0), ev) {
-            if app.links_selected + 1 < app.links.len() {
+            if app.links_selected + 1 < count {
                 app.links_selected += 1
             }
             return tui.Action.Redraw
         }
-        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
-            open_link_idx(mut app, app.links_selected)
+        if tui.matches_chord(tui.chord(' ', 0), ev) && count > 0 {
+            if app.links_selected < count {
+                let link = app.links[app.links_selected].clone()
+                if boodle.moodle.is_file_url(link.url.clone()) {
+                    if app.links_marked.contains(app.links_selected) {
+                        let _ = app.links_marked.remove(app.links_selected)
+                    } else {
+                        let _ = app.links_marked.insert(app.links_selected)
+                    }
+                } else {
+                    notice = .Some("Only file links can be selected for download")
+                }
+            }
+            return_early = true
+        } else if tui.matches_chord(tui.chord('a', 0), ev) && count > 0 {
+            let file_indices: Vec<u64> = []
+            for i in 0..count {
+                if boodle.moodle.is_file_url(app.links[i].url.clone()) {
+                    file_indices.push(i)
+                }
+            }
+            if file_indices.len() == 0 {
+                notice = .Some("No file links here")
+            } else {
+                let all_marked = for idx in file_indices {
+                    if !app.links_marked.contains(idx) { break false }
+                } else { true }
+                if all_marked {
+                    app.links_marked = Set.new()
+                } else {
+                    for i in 0..count {
+                        if boodle.moodle.is_file_url(app.links[i].url.clone()) {
+                            let _ = app.links_marked.insert(i)
+                        }
+                    }
+                }
+            }
+            return_early = true
+        } else if code >= '1' && code <= '9' {
+            let idx = (code - '1').to_u64()
+            if idx < count {
+                open_link = .Some(app.links[idx].clone())
+            }
+        } else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) && count > 0 {
+            if app.links_selected < count {
+                open_link = .Some(app.links[app.links_selected].clone())
+            }
+        } else if tui.matches_chord(tui.chord('d', 0), ev) && count > 0 {
+            if app.links_marked.len() > 0 {
+                for i in 0..count {
+                    if app.links_marked.contains(i) {
+                        download_links.push(app.links[i].clone())
+                    }
+                }
+            } else if app.links_selected < count {
+                let link = app.links[app.links_selected].clone()
+                if boodle.moodle.is_file_url(link.url.clone()) {
+                    download_links.push(link)
+                } else {
+                    notice = .Some("Selected entry is a link, not a file")
+                }
+            }
+        } else if tui.matches_chord(tui.chord('D', 0), ev) && count > 0 {
+            for i in 0..count {
+                if boodle.moodle.is_file_url(app.links[i].url.clone()) {
+                    download_links.push(app.links[i].clone())
+                }
+            }
+            if download_links.len() == 0 {
+                notice = .Some("No file links here")
+            }
+        }
+        if return_early {
+            match notice {
+                .Some(text) => app.status = text,
+                .None => {}
+            }
             return tui.Action.Redraw
         }
-        if code >= '1' && code <= '9' {
-            open_link_idx(mut app, (code - '1').to_u64())
+        if download_links.len() > 0 {
+            app.show_links = false
+            for link in move download_links {
+                app.download_link_file(section_id, section_name, link.url, link.label)
+            }
             return tui.Action.Redraw
+        }
+        match open_link {
+            .Some(link) => {
+                app.show_links = false
+                app.open_external_url(link.url, link.label)
+                return tui.Action.Redraw
+            }
+            .None => {}
+        }
+        match notice {
+            .Some(text) => {
+                app.status = text
+                return tui.Action.Redraw
+            }
+            .None => {}
         }
         return tui.Action.None
     }
@@ -1161,6 +1401,10 @@ priv fn handle_modal_key(
             app.submit_local_modal()
             return tui.Action.Redraw
         }
+        if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) && !(app.modal_kind is .SetMarks) {
+            app.complete_modal_path()
+            return tui.Action.Redraw
+        }
         if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) {
             app.modal_input = pop_char(app.modal_input)
             return tui.Action.Redraw
@@ -1185,7 +1429,7 @@ priv fn handle_key(
     mods: u8,
 ) -> tui.Action needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C' || code == 3) {
-        return tui.Action.None
+        return tui.Action.Quit
     }
     if app.show_help || app.show_theme_picker || app.show_settings || app.show_links || app.show_deadlines || app.modal_active {
         return handle_modal_key(mut app, ev, code, mods)
@@ -1219,11 +1463,23 @@ priv fn handle_key(
         return tui.Action.Redraw
     }
     if tui.matches_chord(tui.chord('/', 0), ev) {
-        app.filter_active = true
-        app.filter_query = ""
-        app.selected_course = 0
-        app.sync_selection()
-        app.load_sections_for_active()
+        if app.view is .Outline {
+            app.filter_active = true
+            if app.focus_content {
+                app.clamp_selections()
+            } else {
+                app.filter_query = ""
+                app.select_first_course_row()
+                app.load_sections_for_active()
+            }
+        }
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        if app.view is .Outline {
+            app.focus_content = !app.focus_content
+            app.clamp_selections()
+        }
         return tui.Action.Redraw
     }
     match app.view {
@@ -1236,7 +1492,7 @@ priv fn handle_key(
     }
 }
 
-priv fn handle_mouse(mut app: App, kind: u8) -> tui.Action {
+priv fn handle_mouse(mut app: App, kind: u8) -> tui.Action needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let up = kind == terminal.MOUSE_SCROLL_UP
     let down = kind == terminal.MOUSE_SCROLL_DOWN
     if !up && !down {
@@ -1269,11 +1525,12 @@ priv fn handle_mouse(mut app: App, kind: u8) -> tui.Action {
     match app.view {
         .Outline => {
             if !app.focus_content {
-                let visible = app.visible_courses()
-                if visible.len() == 0 { return tui.Action.Redraw }
+                let rows = app.sidebar_rows()
+                if rows.len() == 0 { return tui.Action.Redraw }
                 let next = app.selected_course.to_i64() + delta
-                if next >= 0 && next < visible.len().to_i64() {
-                    app.select_course_index(next.to_u64())
+                if next >= 0 && next < rows.len().to_i64() {
+                    app.select_sidebar_index(next.to_u64())
+                    app.load_sections_for_active()
                 }
             } else {
                 let count = app.outline_len()

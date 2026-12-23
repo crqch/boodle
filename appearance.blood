@@ -1,5 +1,6 @@
 namespace boodle.appearance
 
+@derive(Copy)
 pub struct Palette {
     pub canvas: u32,
     pub panel: u32,

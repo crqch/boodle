@@ -37,9 +37,23 @@ pub struct DeadlineItem {
 }
 
 pub struct CourseGroup {
-    pub label: str,
-    pub is_current: bool,
-    pub courses: Vec<boodle.model.Course>,
+    pub label: str
+    pub is_current: bool
+    pub courses: Vec<boodle.model.Course>
+}
+
+pub enum SidebarRow {
+    Group {
+        index: u64
+        label: str
+        is_current: bool
+        collapsed: bool
+        count: u64
+    }
+    Course {
+        id: u64
+        course: boodle.model.Course
+    }
 }
 
 pub enum OutlineRow {
@@ -94,6 +108,7 @@ pub struct App {
     pub collapsed_sections: Set<u64>,
     pub collapsed_years: Vec<str>,
     pub initialized_folds: bool,
+    pub initialized_fold_courses: Set<u64>,
     pub filter_active: bool,
     pub filter_query: str,
     pub view: ViewMode,
@@ -110,6 +125,8 @@ pub struct App {
     pub preview_local_id: u64,
     pub preview_section_id: u64,
     pub preview_section_name: str,
+    pub preview_module: Option<boodle.model.Module>,
+    pub preview_selected_file: u64,
     pub forum_section_id: u64,
     pub forum_section_name: str,
     pub forum_module: Option<boodle.model.Module>,
@@ -137,6 +154,9 @@ pub struct App {
     pub show_links: bool,
     pub links: Vec<boodle.model.TextLink>,
     pub links_selected: u64,
+    pub links_section_id: u64,
+    pub links_section_name: str,
+    pub links_marked: Set<u64>,
     pub modal_active: bool,
     pub modal_kind: LocalModalKind,
     pub modal_section_id: u64,
@@ -175,6 +195,7 @@ priv fn empty_app() -> App {
         collapsed_sections: Set.new(),
         collapsed_years: [],
         initialized_folds: false,
+        initialized_fold_courses: Set.new(),
         filter_active: false,
         filter_query: "",
         view: .Outline,
@@ -191,6 +212,8 @@ priv fn empty_app() -> App {
         preview_local_id: 0,
         preview_section_id: 0,
         preview_section_name: "",
+        preview_module: .None,
+        preview_selected_file: 0,
         forum_section_id: 0,
         forum_section_name: "",
         forum_module: .None,
@@ -218,6 +241,9 @@ priv fn empty_app() -> App {
         show_links: false,
         links: [],
         links_selected: 0,
+        links_section_id: 0,
+        links_section_name: "",
+        links_marked: Set.new(),
         modal_active: false,
         modal_kind: .AttachFile,
         modal_section_id: 0,
@@ -257,7 +283,9 @@ pub fn App.from_demo(config: boodle.config.Config, state: boodle.state.LocalStat
     app.show_theme_picker = !app.config.theme_configured
     app.theme_picker_selected = theme_index(app.config.theme)
     app.status = "Demo mode — j/k move, Enter open, ? help, q quit"
+    app.init_year_folds()
     app.sync_selection()
+    app.apply_initial_week_fold()
     app
 }
 
@@ -275,6 +303,11 @@ pub fn App.from_live(session: boodle.session.Session, config: boodle.config.Conf
     app.today = boodle.dates.CivilDate.today_utc()
     app.cache = cache
     app.courses = app.cache.courses.clone()
+    for i in 0..app.courses.len() {
+        if app.courses[i].summary.contains("<") {
+            app.courses[i].summary = boodle.moodle.strip_html(app.courses[i].summary.clone())
+        }
+    }
     for c in app.courses {
         let secs = boodle.cache.sections_for(app.cache, c.id)
         if secs.len() > 0 {
@@ -284,7 +317,9 @@ pub fn App.from_live(session: boodle.session.Session, config: boodle.config.Conf
     app.show_theme_picker = !app.config.theme_configured
     app.theme_picker_selected = theme_index(app.config.theme)
     app.status = "Loaded from disk cache"
-    app.sync_selection()
+    app.init_year_folds()
+    app.clamp_selections()
+    app.apply_initial_week_fold()
     app
 }
 
@@ -322,10 +357,17 @@ pub fn App.save_config(mut app: App) needs { std.sys.Env, std.sys.Fs } {
 
 pub fn App.grouped_courses(app: App) -> Vec<CourseGroup> {
     let groups: Vec<CourseGroup> = []
-    let query = std.text.lower(app.filter_query.trim().clone())
+    let query = if app.focus_content { "" } else { std.text.lower(app.filter_query.trim().clone()) }
     let current_term = boodle.dates.AcademicTerm.from_date(app.today)
+    let has_visible = false
     for c in app.courses {
-        if !app.show_hidden && c.hidden {
+        if !c.hidden {
+            has_visible = true
+            break
+        }
+    }
+    for c in app.courses {
+        if !app.show_hidden && c.hidden && has_visible {
             continue
         }
         if query.len() > 0 {
@@ -390,10 +432,26 @@ pub fn App.toggle_year(mut app: App, label: str) -> () {
     app.sync_selection()
 }
 
+pub fn App.collapse_all_years(mut app: App) -> () {
+    let groups = app.grouped_courses()
+    for g in groups {
+        if !app.is_year_collapsed(g.label) {
+            app.collapsed_years.push(g.label.clone())
+        }
+    }
+    app.sync_selection()
+}
+
+pub fn App.expand_all_years(mut app: App) -> () {
+    app.collapsed_years = []
+    app.sync_selection()
+}
+
 pub fn App.visible_courses(app: App) -> Vec<boodle.model.Course> {
     let out: Vec<boodle.model.Course> = []
+    let filtering = !app.focus_content && app.filter_query.trim().len() > 0
     for group in app.grouped_courses() {
-        if app.is_year_collapsed(group.label) {
+        if !filtering && app.is_year_collapsed(group.label) {
             continue
         }
         for c in group.courses {
@@ -403,7 +461,164 @@ pub fn App.visible_courses(app: App) -> Vec<boodle.model.Course> {
     out
 }
 
+pub fn App.sidebar_rows(app: App) -> Vec<SidebarRow> {
+    let rows: Vec<SidebarRow> = []
+    let filtering = !app.focus_content && app.filter_query.trim().len() > 0
+    let groups = app.grouped_courses()
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        let collapsed = !filtering && app.is_year_collapsed(group.label)
+        let count = group.courses.len()
+        let label = group.label.clone()
+        let is_current = group.is_current
+        rows.push(SidebarRow.Group {
+            index: gi,
+            label: label,
+            is_current: is_current,
+            collapsed: collapsed,
+            count: count,
+        })
+        if !collapsed {
+            for c in group.courses {
+                rows.push(SidebarRow.Course { id: c.id, course: c.clone() })
+            }
+        }
+    }
+    rows
+}
+
+pub fn App.select_sidebar_index(mut app: App, idx: u64) -> () {
+    let rows = app.sidebar_rows()
+    if rows.len() == 0 {
+        app.selected_course = 0
+        app.active_course_id = .None
+        app.active_sections = []
+        return
+    }
+    let clamped = if idx >= rows.len() { rows.len() - 1 } else { idx }
+    app.selected_course = clamped
+    match rows[clamped] {
+        .Course { id, .. } => {
+            app.selected_row = 0
+            if app.active_course_id != .Some(id) {
+                app.set_active_course(id)
+            }
+        }
+        .Group { .. } => {}
+    }
+}
+
+pub fn App.select_first_course_row(mut app: App) -> () {
+    let rows = app.sidebar_rows()
+    for i in 0..rows.len() {
+        match rows[i] {
+            .Course { .. } => {
+                app.select_sidebar_index(i)
+                return
+            }
+            _ => {}
+        }
+    }
+    app.selected_course = 0
+}
+
+pub fn App.init_year_folds(mut app: App) -> () {
+    if app.initialized_folds || app.courses.len() == 0 {
+        return
+    }
+    app.initialized_folds = true
+    let groups = app.grouped_courses()
+    if groups.len() == 0 {
+        return
+    }
+    let open_label = ""
+    let found_current = false
+    for g in groups {
+        if g.is_current {
+            open_label = g.label.clone()
+            found_current = true
+            break
+        }
+    }
+    if !found_current {
+        open_label = groups[0].label.clone()
+    }
+    app.collapsed_years = []
+    for g in groups {
+        if g.label != open_label {
+            app.collapsed_years.push(g.label.clone())
+        }
+    }
+    app.select_first_course_row()
+}
+
+pub fn App.apply_initial_week_fold(mut app: App) -> () {
+    let course = match app.active_course() {
+        .Some(c) => c,
+        .None => return
+    }
+    if app.initialized_fold_courses.contains(course.id) {
+        return
+    }
+    let sections: Vec<boodle.model.Section> = match app.sections.lookup(course.id) {
+        .Some(list) => list.clone(),
+        .None => {
+            if app.active_sections.len() == 0 {
+                return
+            }
+            app.active_sections.clone()
+        }
+    }
+    if sections.len() == 0 {
+        return
+    }
+    let _ = app.initialized_fold_courses.insert(course.id)
+    let course_format = course.format
+    let course_start = course.startdate
+    let current_ids: Vec<u64> = []
+    for section in sections {
+        if boodle.dates.is_current_week_section(
+            course_format,
+            course_start,
+            section.section_num,
+            section.name,
+            app.today,
+        ) {
+            current_ids.push(section.id)
+        }
+    }
+    if current_ids.len() == 0 {
+        for section in sections {
+            let _ = app.collapsed_sections.insert(section.id)
+        }
+        return
+    }
+    for section in sections {
+        if current_ids.contains(section.id) {
+            let _ = app.collapsed_sections.remove(section.id)
+        } else {
+            let _ = app.collapsed_sections.insert(section.id)
+        }
+    }
+    let first_current = current_ids[0]
+    let rows = app.outline_rows()
+    for i in 0..rows.len() {
+        match rows[i] {
+            .Section { section_id, .. } => {
+                if section_id == first_current {
+                    app.selected_row = i
+                    break
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn App.set_active_course(mut app: App, course_id: u64) -> () {
+    if app.active_course_id != .Some(course_id) {
+        app.view = .Outline
+    }
     app.active_course_id = .Some(course_id)
     app.active_sections = []
     match app.sections.lookup(course_id) {
@@ -411,48 +626,63 @@ pub fn App.set_active_course(mut app: App, course_id: u64) -> () {
         .None => {}
     }
     app.selected_row = 0
+    app.apply_initial_week_fold()
 }
 
 pub fn App.select_course_index(mut app: App, idx: u64) -> () {
-    let visible = app.visible_courses()
-    if visible.len() == 0 {
-        app.selected_course = 0
-        app.active_course_id = .None
-        app.active_sections = []
-        return
+    let rows = app.sidebar_rows()
+    let course_ordinal: u64 = 0
+    for i in 0..rows.len() {
+        match rows[i] {
+            .Course { .. } => {
+                if course_ordinal == idx {
+                    app.select_sidebar_index(i)
+                    return
+                }
+                course_ordinal += 1
+            }
+            _ => {}
+        }
     }
-    let clamped = if idx >= visible.len() { visible.len() - 1 } else { idx }
-    app.selected_course = clamped
-    app.selected_row = 0
-    let id = visible[clamped].id
-    if app.active_course_id != .Some(id) {
-        app.set_active_course(id)
-    }
+    app.select_sidebar_index(0)
 }
 
 pub fn App.sync_selection(mut app: App) -> () {
-    let visible = app.visible_courses()
-    if visible.len() == 0 {
+    let rows = app.sidebar_rows()
+    if rows.len() == 0 {
         app.selected_course = 0
         app.active_course_id = .None
         app.active_sections = []
         return
     }
-    let clamped = if app.selected_course >= visible.len() { visible.len() - 1 } else { app.selected_course }
+    let clamped = if app.selected_course >= rows.len() { rows.len() - 1 } else { app.selected_course }
     app.selected_course = clamped
-    let id = visible[clamped].id
-    if app.active_course_id != .Some(id) {
-        app.set_active_course(id)
+    match rows[clamped] {
+        .Course { id, .. } => {
+            if app.active_course_id != .Some(id) {
+                app.set_active_course(id)
+            }
+        }
+        .Group { .. } => {
+            if app.active_course_id is .None {
+                app.select_first_course_row()
+            }
+        }
     }
 }
 
 pub fn App.active_course(app: App) -> Option<boodle.model.Course> {
-    let visible = app.visible_courses()
-    if visible.len() == 0 {
-        return .None
+    match app.active_course_id {
+        .Some(id) => {
+            for c in app.courses {
+                if c.id == id {
+                    return .Some(c.clone())
+                }
+            }
+            .None
+        }
+        .None => .None
     }
-    let idx = if app.selected_course >= visible.len() { visible.len() - 1 } else { app.selected_course }
-    .Some(visible[idx].clone())
 }
 
 pub fn App.refresh_courses(mut app: App) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -470,14 +700,73 @@ pub fn App.refresh_courses(mut app: App) needs { std.sys.Process, std.sys.Env, s
     match res {
         .Ok(courses) => {
             let count = courses.len()
+            let prev_id = app.active_course_id
             app.courses = courses.clone()
             boodle.cache.set_courses(mut app.cache, courses)
             app.save_cache()
-            app.sync_selection()
-            app.load_sections_for_active()
+            let rows = app.sidebar_rows()
+            let restored = false
+            match prev_id {
+                .Some(pid) => {
+                    for i in 0..rows.len() {
+                        match rows[i] {
+                            .Course { id, .. } => {
+                                if id == pid {
+                                    app.selected_course = i
+                                    restored = true
+                                    break
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if !restored {
+                app.sync_selection()
+            }
+            app.apply_initial_week_fold()
+            app.clamp_selections()
             app.status = "Refreshed $count courses"
+            app.refresh_sections_for_active()
         }
         .Err(err) => app.status = boodle.error.user_message(err)
+    }
+}
+
+pub fn App.refresh_sections_for_active(mut app: App) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let course_id = match app.active_course_id {
+        .Some(id) => id,
+        .None => return
+    }
+    if !app.has_live {
+        return
+    }
+    let client = app.client()
+    let res: Result<Vec<boodle.model.Section>, boodle.error.Error> = try {
+        .Ok(client.get_course_contents(course_id)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(sections) => {
+            let count = sections.len()
+            app.sections.insert(course_id, sections.clone())
+            boodle.cache.set_sections(mut app.cache, course_id, sections.clone())
+            app.save_cache()
+            if app.active_course_id == .Some(course_id) {
+                app.active_sections = sections
+                app.apply_initial_week_fold()
+                app.clamp_selections()
+            }
+            app.status = "Synced $count sections"
+        }
+        .Err(err) => {
+            if app.active_course_id == .Some(course_id) {
+                app.status = "Failed to load course: ${boodle.error.user_message(err)}"
+            }
+        }
     }
 }
 
@@ -489,6 +778,7 @@ pub fn App.load_sections_for_active(mut app: App) needs { std.sys.Process, std.s
     match app.sections.lookup(course_id) {
         .Some(list) => {
             app.active_sections = list.clone()
+            app.apply_initial_week_fold()
             return
         }
         .None => {}
@@ -511,6 +801,8 @@ pub fn App.load_sections_for_active(mut app: App) needs { std.sys.Process, std.s
             app.save_cache()
             if app.active_course_id == .Some(course_id) {
                 app.active_sections = sections
+                app.apply_initial_week_fold()
+                app.clamp_selections()
             }
             app.status = "Loaded $count sections"
         }
@@ -538,6 +830,8 @@ pub fn App.ensure_sections_for(mut app: App, course_id: u64) needs { std.sys.Pro
             app.save_cache()
             if app.active_course_id == .Some(course_id) {
                 app.active_sections = sections
+                app.apply_initial_week_fold()
+                app.clamp_selections()
             }
         }
         .Err(err) => app.status = boodle.error.user_message(err)
@@ -555,12 +849,48 @@ pub fn App.outline_rows(app: App) -> Vec<OutlineRow> {
         .Some(c) => c.startdate,
         .None => Option.None
     }
+    let query = if app.focus_content { std.text.lower(app.filter_query.trim().clone()) } else { "" }
     for section in app.active_sections {
+        let matching_modules: Vec<boodle.model.Module> = []
+        if query.len() == 0 {
+            for m in section.modules {
+                matching_modules.push(m.clone())
+            }
+        } else {
+            for m in section.modules {
+                let name_match = std.text.lower(m.name.clone()).contains(query)
+                let desc_match = match m.description {
+                    .Some(d) => std.text.lower(d.clone()).contains(query),
+                    .None => false
+                }
+                if name_match || desc_match {
+                    matching_modules.push(m.clone())
+                }
+            }
+        }
+        let entries = boodle.state.local_entries(app.state, section.id)
+        let matching_locals: Vec<boodle.state.LocalEntry> = []
+        if query.len() == 0 {
+            for e in entries {
+                matching_locals.push(e.clone())
+            }
+        } else {
+            for e in entries {
+                if std.text.lower(e.name.clone()).contains(query) || std.text.lower(e.path.clone()).contains(query) {
+                    matching_locals.push(e.clone())
+                }
+            }
+        }
+        let section_matches = query.len() == 0
+            || std.text.lower(section.name.clone()).contains(query)
+            || std.text.lower(section.summary.clone()).contains(query)
+        if !section_matches && matching_modules.len() == 0 && matching_locals.len() == 0 {
+            continue
+        }
         let module_ids: Vec<u64> = []
         for m in section.modules {
             module_ids.push(m.id)
         }
-        let entries = boodle.state.local_entries(app.state, section.id)
         let local_ids: Vec<u64> = []
         for e in entries {
             local_ids.push(e.id)
@@ -572,7 +902,7 @@ pub fn App.outline_rows(app: App) -> Vec<OutlineRow> {
         let done = boodle.state.is_section_done(app.state, section.id, all_ids)
         let done_count = boodle.state.done_count(app.state, all_ids)
         let score = boodle.state.section_score(app.state, section.id)
-        let collapsed = app.collapsed_sections.contains(section.id)
+        let collapsed = query.len() == 0 && app.collapsed_sections.contains(section.id)
         let is_current = boodle.dates.is_current_week_section(course_format, course_start, section.section_num, section.name, app.today)
         let name = if section.name.trim().is_empty() { "Section ${section.section_num}" } else { section.name.clone() }
         let section_name = name.clone()
@@ -589,7 +919,14 @@ pub fn App.outline_rows(app: App) -> Vec<OutlineRow> {
             collapsed,
         })
         if !collapsed {
-            for m in section.modules {
+            let show_modules: Vec<boodle.model.Module> = if query.len() > 0 && matching_modules.len() > 0 {
+                matching_modules.clone()
+            } else if query.len() == 0 || section_matches {
+                section.modules.clone()
+            } else {
+                []
+            }
+            for m in show_modules {
                 let done = boodle.state.is_module_done(app.state, m.id)
                 rows.push(OutlineRow.Module {
                     section_id: section.id,
@@ -598,12 +935,19 @@ pub fn App.outline_rows(app: App) -> Vec<OutlineRow> {
                     done,
                 })
             }
-            for entry in move entries {
+            let show_locals: Vec<boodle.state.LocalEntry> = if query.len() > 0 && matching_locals.len() > 0 {
+                matching_locals
+            } else if query.len() == 0 || section_matches {
+                entries.clone()
+            } else {
+                []
+            }
+            for entry in show_locals {
                 let done = boodle.state.is_module_done(app.state, entry.id)
                 rows.push(OutlineRow.Local {
                     section_id: section.id,
                     section_name: section_name.clone(),
-                    entry,
+                    entry: entry.clone(),
                     done,
                 })
             }
@@ -623,11 +967,11 @@ pub fn App.clamp_selections(mut app: App) -> () {
     } else if app.selected_row >= count {
         app.selected_row = count - 1
     }
-    let visible = app.visible_courses()
-    if visible.len() == 0 {
+    let rows = app.sidebar_rows()
+    if rows.len() == 0 {
         app.selected_course = 0
-    } else if app.selected_course >= visible.len() {
-        app.selected_course = visible.len() - 1
+    } else if app.selected_course >= rows.len() {
+        app.selected_course = rows.len() - 1
     }
 }
 
@@ -637,6 +981,7 @@ pub fn App.toggle_section(mut app: App, section_id: u64) -> () {
     } else {
         let _ = app.collapsed_sections.insert(section_id)
     }
+    app.clamp_selections()
 }
 
 pub fn App.collapse_all(mut app: App) -> () {
@@ -669,7 +1014,14 @@ pub fn App.set_preview(
     app.preview_local_id = local_id
     app.preview_section_id = section_id
     app.preview_section_name = section_name.clone()
+    app.preview_module = .None
+    app.preview_selected_file = 0
     app.view = .TextPreview
+}
+
+pub fn App.set_preview_module(mut app: App, module: boodle.model.Module, selected_file: u64) -> () {
+    app.preview_module = .Some(module.clone())
+    app.preview_selected_file = selected_file
 }
 
 pub fn App.preview_section(mut app: App, section_id: u64, name: str, summary: str) -> () {
@@ -690,32 +1042,92 @@ pub fn App.preview_local(
         std.Malformed { .. } => .Err("invalid UTF-8")
     }
     match res {
-        .Ok(content) => app.set_preview(entry.name.clone(), entry.path.clone(), content, entry.id, section_id, section_name)
+        .Ok(raw) => {
+            let lower = std.text.lower(entry.name.clone())
+            let content = if lower.ends_with(".html") || lower.ends_with(".htm") {
+                boodle.moodle.strip_html(raw)
+            } else {
+                raw
+            }
+            app.set_preview(entry.name.clone(), entry.path.clone(), content, entry.id, section_id, section_name)
+        }
         .Err(_) => app.status = "Could not read ${entry.path}"
     }
 }
 
-pub fn App.open_links(mut app: App, links: Vec<boodle.model.TextLink>) needs { std.sys.Process } {
+pub fn App.open_external_url(mut app: App, url: str, label: str) needs { std.sys.Process } {
+    let target = if app.has_live {
+        app.client().browser_url(url)
+    } else {
+        url.clone()
+    }
+    if boodle.downloads.open_with_xdg(target) {
+        app.status = "Opened $label"
+    } else {
+        app.status = "xdg-open failed for $label"
+    }
+}
+
+pub fn App.open_links(
+    mut app: App,
+    section_id: u64,
+    section_name: str,
+    links: Vec<boodle.model.TextLink>,
+) needs { std.sys.Process } {
     if links.len() == 0 {
-        app.status = "No links found"
+        app.status = "No links found here"
         return
     }
-    if links.len() == 1 {
-        let url = links[0].url.clone()
-        if boodle.downloads.open_with_xdg(url.clone()) {
-            app.status = "Opened $url"
-        } else {
-            app.status = "xdg-open failed for $url"
-        }
+    if links.len() == 1 && !boodle.moodle.is_file_url(links[0].url.clone()) {
+        let link = links[0].clone()
+        app.open_external_url(link.url, link.label)
         return
     }
     app.links = links.clone()
     app.links_selected = 0
+    app.links_section_id = section_id
+    app.links_section_name = section_name.clone()
+    app.links_marked = Set.new()
     app.show_links = true
+}
+
+pub fn App.open_single_link(
+    mut app: App,
+    section_id: u64,
+    section_name: str,
+    url: str,
+    label: str,
+) needs { std.sys.Process } {
+    let links: Vec<boodle.model.TextLink> = [boodle.model.TextLink { label: label.clone(), url: url.clone() }]
+    app.open_links(section_id, section_name, links)
+}
+
+pub fn App.download_link_file(
+    mut app: App,
+    section_id: u64,
+    section_name: str,
+    url: str,
+    label: str,
+) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let filename = boodle.moodle.filename_from_url(url.clone())
+    let file = boodle.model.ModuleFile {
+        filename: filename,
+        filepath: "",
+        filesize: 0,
+        fileurl: url.clone(),
+        timemodified: .None,
+        mimetype: .None,
+    }
+    let _ = label
+    app.download_one(section_id, section_name, file, .None)
 }
 
 pub fn App.download_dir(app: App) -> str needs { std.sys.Env } {
     boodle.config.resolved_download_dir(app.config) ?? "."
+}
+
+pub fn App.course_download_dir(app: App, course: boodle.model.Course) -> str needs { std.sys.Env } {
+    boodle.config.resolved_course_download_dir(app.config, course) ?? "."
 }
 
 pub fn App.download_one(
@@ -733,11 +1145,15 @@ pub fn App.download_one(
         .Some(c) => c,
         .None => return
     }
-    let base = app.download_dir()
-    let dest = boodle.downloads.target_path(base, course, section_name.clone(), file.clone())
+    let course_dir = app.course_download_dir(course)
+    let dest = boodle.downloads.target_path_in_dir(course_dir, section_name.clone(), file.clone())
     let downloaded = if boodle.downloads.is_downloaded(dest, file.filesize) {
         true
     } else {
+        if file.fileurl.is_empty() {
+            app.status = "No download URL for `${file.filename}`"
+            return
+        }
         let client = app.client()
         let res: Result<str, boodle.error.Error> = try {
             .Ok(client.download_file(file.fileurl.clone(), dest.clone())?)
@@ -791,7 +1207,13 @@ pub fn App.download_one(
             }
             match res {
                 .Ok(content) => {
-                    app.set_preview(file.filename.clone(), dest, content, 0, section_id, section_name)
+                    let lower = std.text.lower(file.filename.clone())
+                    let shown = if lower.ends_with(".html") || lower.ends_with(".htm") {
+                        boodle.moodle.strip_html(content)
+                    } else {
+                        content
+                    }
+                    app.set_preview(file.filename.clone(), dest, shown, 0, section_id, section_name)
                     app.status = "Downloaded ${file.filename}"
                 }
                 .Err(_) => app.status = "Downloaded ${file.filename} (preview failed)"
@@ -819,13 +1241,18 @@ pub fn App.download_batch(
         .Some(c) => c,
         .None => return
     }
-    let base = app.download_dir()
+    let course_dir = app.course_download_dir(course)
     let client = app.client()
     let ok_count: u64 = 0
     let fail_count: u64 = 0
     let last_error = ""
     for file in files {
-        let dest = boodle.downloads.target_path(base, course, section_name, file)
+        let dest = boodle.downloads.target_path_in_dir(course_dir, section_name, file.clone())
+        if file.fileurl.is_empty() {
+            fail_count += 1
+            last_error = "missing download URL for `${file.filename}`"
+            continue
+        }
         if boodle.downloads.is_downloaded(dest, file.filesize) {
             ok_count += 1
             continue
@@ -856,6 +1283,21 @@ pub fn App.open_module(
     section_name: str,
     move module: boodle.model.Module,
 ) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if module.kind is .Url {
+        match module.url {
+            .Some(url) if !url.is_empty() => {
+                let label = module.name.clone()
+                app.open_single_link(section_id, section_name.clone(), url, label)
+            }
+            _ => app.status = "Link has no URL"
+        }
+        return
+    }
+    if module.kind is .Resource && module.contents.len() == 1 {
+        let file = module.contents[0].clone()
+        app.download_one(section_id, section_name.clone(), file, .Preferred)
+        return
+    }
     if module.kind is .Page {
         let content = match module.page_content {
             .Some(c) => c.clone(),
@@ -863,6 +1305,7 @@ pub fn App.open_module(
                 let cached: Option<str> = match app.pages.lookup(module.id) {
                     .Some(c) => Option.Some(c),
                     .None => {
+                        let found: Option<str> = .None
                         if app.has_live {
                             let client = app.client()
                             let cid = app.active_course_id ?? 0
@@ -879,18 +1322,47 @@ pub fn App.open_module(
                                             .None => {}
                                         }
                                     }
-                                    match app.pages.lookup(module.id) {
-                                        .Some(c) => Option.Some(c),
-                                        .None => Option.None
-                                    }
+                                    found = app.pages.lookup(module.id)
                                 }
                                 .Err(err) => {
                                     app.status = boodle.error.user_message(err)
-                                    .None
                                 }
                             }
-                        } else {
-                            Option.None
+                        }
+                        match found {
+                            .Some(c) => Option.Some(c),
+                            .None => {
+                                if app.has_live {
+                                    let fallback_url: Option<str> = match module.contents.len() {
+                                        0 => .None,
+                                        _ => {
+                                            let u = module.contents[0].fileurl.clone()
+                                            if u.is_empty() { .None } else { .Some(u) }
+                                        }
+                                    }
+                                    let target_url: Option<str> = match fallback_url {
+                                        .Some(u) => .Some(u),
+                                        .None => module.url.clone()
+                                    }
+                                    match target_url {
+                                        .Some(url) if !url.is_empty() => {
+                                            let client = app.client()
+                                            let res: Result<str, boodle.error.Error> = try {
+                                                .Ok(client.fetch_authenticated_text(url)?)
+                                            } catch {
+                                                err => .Err(err)
+                                            }
+                                            match res {
+                                                .Ok(html) => Option.Some(boodle.moodle.strip_html(html)),
+                                                .Err(_) => Option.None
+                                            }
+                                        }
+                                        _ => Option.None
+                                    }
+                                } else {
+                                    Option.None
+                                }
+                            }
                         }
                     }
                 }
@@ -1172,16 +1644,61 @@ pub fn App.open_selected(mut app: App) needs { std.sys.Process, std.sys.Env, std
             app.open_module(section_id, section_name.clone(), module.clone())
         }
         .Local { section_id, section_name, entry, .. } => {
-            if boodle.state.is_typst_or_latex(entry.path.clone()) || boodle.downloads.is_text_file(boodle.model.ModuleFile { filename: entry.name.clone(), filepath: "/", filesize: 0, fileurl: "", timemodified: .None, mimetype: .None }) {
-                app.preview_local(section_id, section_name.clone(), entry.clone())
-            } else {
-                let expanded = boodle.paths.expand_tilde(entry.path.clone())
-                if boodle.downloads.open_with_xdg(expanded) {
-                    app.status = "Opened ${entry.name}"
-                } else {
-                    app.status = "xdg-open failed for ${entry.name}"
-                }
-            }
+            app.open_local_entry(section_id, section_name.clone(), entry.clone())
+        }
+    }
+}
+
+pub fn App.open_local_entry(
+    mut app: App,
+    section_id: u64,
+    section_name: str,
+    entry: boodle.state.LocalEntry,
+) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if boodle.state.is_typst_or_latex(entry.path.clone()) {
+        app.open_companion_pdf(section_id, entry, false)
+        return
+    }
+    app.preview_or_open_local_file(section_id, section_name, entry)
+}
+
+pub fn App.preview_or_open_local_file(
+    mut app: App,
+    section_id: u64,
+    section_name: str,
+    entry: boodle.state.LocalEntry,
+) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let expanded = boodle.paths.expand_tilde(entry.path.clone())
+    let exists = try {
+        std.sys.Fs.exists(expanded.clone())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        app.status = "File not found: $expanded"
+        return
+    }
+    let probe = boodle.model.ModuleFile {
+        filename: entry.name.clone(),
+        filepath: "",
+        filesize: 0,
+        fileurl: "",
+        timemodified: .None,
+        mimetype: .None,
+    }
+    if boodle.downloads.is_image_file(probe.clone()) {
+        if boodle.downloads.open_with_xdg(expanded) {
+            app.status = "Opened ${entry.name}"
+        } else {
+            app.status = "xdg-open failed for ${entry.name}"
+        }
+    } else if boodle.downloads.is_text_file(probe) {
+        app.preview_local(section_id, section_name, entry)
+    } else {
+        if boodle.downloads.open_with_xdg(expanded) {
+            app.status = "Opened ${entry.name}"
+        } else {
+            app.status = "xdg-open failed for ${entry.name}"
         }
     }
 }
@@ -1190,8 +1707,30 @@ pub fn App.load_deadlines(mut app: App) needs { std.sys.Process, std.sys.Env, st
     let items: Vec<DeadlineItem> = []
     if app.has_live {
         let course_ids: Vec<u64> = []
+        let current_term = boodle.dates.AcademicTerm.from_date(app.today)
+        let has_visible = false
         for c in app.courses {
-            course_ids.push(c.id)
+            if !c.hidden {
+                has_visible = true
+                break
+            }
+        }
+        let candidates: Vec<boodle.model.Course> = []
+        for c in app.courses {
+            if !app.show_hidden && c.hidden && has_visible {
+                continue
+            }
+            candidates.push(c.clone())
+        }
+        for c in candidates {
+            if boodle.dates.detect_course_term(c.fullname, c.shortname, c.startdate, c.enddate, app.today) == .Some(current_term) {
+                course_ids.push(c.id)
+            }
+        }
+        if course_ids.len() == 0 {
+            for c in candidates {
+                course_ids.push(c.id)
+            }
         }
         let client = app.client()
         let res: Result<Vec<(u64, boodle.model.AssignmentDetails)>, boodle.error.Error> = try {
@@ -1283,6 +1822,21 @@ pub fn App.open_deadline_item(mut app: App, idx: u64) needs { std.sys.Process, s
     app.filter_query = ""
     app.filter_active = false
     app.show_hidden = true
+    for c in app.courses {
+        if c.id == item.course_id {
+            let term = boodle.dates.detect_course_term(c.fullname, c.shortname, c.startdate, c.enddate, app.today)
+            let label = match term {
+                .Some(t) => t.label(),
+                .None => "Other courses"
+            }
+            for i in 0..app.collapsed_years.len() {
+                if app.collapsed_years[i] == label {
+                    let _ = app.collapsed_years.remove(i) ?? ""
+                    break
+                }
+            }
+        }
+    }
     let visible = app.visible_courses()
     let found = false
     for i in 0..visible.len() {
@@ -1296,27 +1850,46 @@ pub fn App.open_deadline_item(mut app: App, idx: u64) needs { std.sys.Process, s
         app.status = "Course not found in sidebar"
         return
     }
+    app.load_sections_for_active()
     app.ensure_sections_for(item.course_id)
-    let rows = app.outline_rows()
-    let target: Option<u64> = .None
-    for i in 0..rows.len() {
-        match rows[i] {
-            .Module { module, .. } => {
-                if module.id == item.cmid {
-                    target = .Some(i)
+    let section_id: u64 = 0
+    let section_name = item.course_shortname.clone()
+    let found_module: Option<boodle.model.Module> = .None
+    match app.sections.lookup(item.course_id) {
+        .Some(sections) => {
+            for section in sections {
+                for m in section.modules {
+                    if m.id == item.cmid {
+                        section_id = section.id
+                        section_name = section.name.clone()
+                        found_module = .Some(m.clone())
+                    }
                 }
             }
-            _ => {}
+        }
+        .None => {}
+    }
+    let module = match found_module {
+        .Some(m) => m,
+        .None => boodle.model.Module {
+            id: item.cmid,
+            instance: .Some(item.details.id),
+            name: item.name.clone(),
+            kind: .Assign,
+            description: .Some(item.details.intro.clone()),
+            url: .None,
+            contents: item.details.intro_attachments.clone(),
+            page_content: .None,
         }
     }
-    match target {
-        .Some(i) => {
-            app.selected_row = i
-            app.focus_content = true
-            app.open_selected()
-        }
-        .None => app.status = "Assignment not found in course outline"
-    }
+    app.assignments.insert(module.id, item.details.clone())
+    app.assign_section_id = section_id
+    app.assign_section_name = section_name
+    app.assign_module = .Some(module.clone())
+    app.assign_selected_file = 0
+    app.assign_scroll = 0
+    app.focus_content = true
+    app.view = .Assignment
 }
 
 pub fn App.open_local_link(mut app: App, entry: boodle.state.LocalEntry) needs { std.sys.Env, std.sys.Process } {
@@ -1349,33 +1922,64 @@ pub fn App.remove_local(mut app: App, section_id: u64, entry: boodle.state.Local
 }
 
 pub fn App.open_companion_pdf(mut app: App, section_id: u64, entry: boodle.state.LocalEntry, manual: bool) needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
-    match entry.pdf_path {
-        .Some(pdf) if !manual => {
-            let expanded = boodle.paths.expand_tilde(pdf.clone())
-            if boodle.downloads.open_with_xdg(expanded) {
-                app.status = "Opened $pdf"
-            } else {
-                app.status = "xdg-open failed for $pdf"
-            }
-        }
-        _ => {
-            if manual {
-                let initial = match entry.pdf_path {
-                    .Some(p) => p,
-                    .None => ""
+    if !manual {
+        match entry.pdf_path {
+            .Some(pdf) => {
+                let expanded = boodle.paths.expand_tilde(pdf.clone())
+                let exists = try {
+                    std.sys.Fs.exists(expanded.clone())?
+                } catch {
+                    std.sys.IoError { .. } => false
                 }
-                app.modal_active = true
-                app.modal_kind = .AttachPdf
-                app.modal_section_id = section_id
-                app.modal_section_name = ""
-                app.modal_entry_id = entry.id
-                app.modal_entry_name = entry.name.clone()
-                app.modal_input = initial.clone()
-                app.modal_hint = "Path to companion PDF (empty to unlink), Enter to save"
+                if exists {
+                    if boodle.downloads.open_with_xdg(expanded) {
+                        app.status = "Opened PDF: $pdf"
+                    } else {
+                        app.status = "xdg-open failed for $pdf"
+                    }
+                    return
+                }
+            }
+            .None => {}
+        }
+        match boodle.state.detect_companion_pdf(entry.path.clone()) {
+            .Some(detected) => {
+                let _ = boodle.state.set_local_pdf(mut app.state, section_id, entry.id, .Some(detected.clone()))
+                app.save_state()
+                let expanded = boodle.paths.expand_tilde(detected.clone())
+                if boodle.downloads.open_with_xdg(expanded) {
+                    app.status = "Linked & opened PDF: $detected"
+                } else {
+                    app.status = "Linked $detected, xdg-open failed"
+                }
+                return
+            }
+            .None => {}
+        }
+    }
+    let initial: str = match entry.pdf_path {
+        .Some(p) => p.clone(),
+        .None => {
+            let expanded = boodle.paths.expand_tilde(entry.path.clone())
+            let parent = std.path.parent(expanded) ?? ""
+            if parent.len() > 0 {
+                "${parent}/"
             } else {
-                app.status = "No companion PDF linked — press P to link one"
+                "~/"
             }
         }
+    }
+    app.modal_active = true
+    app.modal_kind = .AttachPdf
+    app.modal_section_id = section_id
+    app.modal_section_name = ""
+    app.modal_entry_id = entry.id
+    app.modal_entry_name = entry.name.clone()
+    app.modal_input = initial
+    app.modal_hint = if manual {
+        "Path to companion PDF (empty to unlink), Tab completes, Enter to save"
+    } else {
+        "No sibling .pdf found — pick a PDF manually (Tab completes)"
     }
 }
 
@@ -1403,7 +2007,91 @@ pub fn App.attach_file_modal(mut app: App, section_id: u64, section_name: str) -
     app.modal_entry_id = 0
     app.modal_entry_name = ""
     app.modal_input = initial
-    app.modal_hint = "Path to local file, Enter to attach"
+    app.modal_hint = "Tab to autocomplete paths, Enter to attach"
+}
+
+priv fn pop_last_scalar(s: str) -> str {
+    let end = s.len()
+    if end == 0 {
+        return ""
+    }
+    let i = end - 1
+    while i > 0 && (s.byte(i) & 0xC0) == 0x80 {
+        i -= 1
+    }
+    s[0..i].clone()
+}
+
+pub fn App.complete_modal_path(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    let input = app.modal_input.clone()
+    let expanded = boodle.paths.expand_tilde(input.clone())
+    let dir = ""
+    let prefix = ""
+    if input.ends_with("/") {
+        dir = expanded
+        prefix = ""
+    } else {
+        dir = std.path.parent(expanded) ?? "."
+        prefix = match std.path.file_name_view_in(std.path.host_flavor(), expanded) {
+            .Some(name) => name.to_owned(),
+            .None => ""
+        }
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            app.modal_hint = "Directory not found: $dir"
+            return
+        }
+    }
+    let matches: Vec<(str, bool)> = []
+    for e in entries {
+        if e.name.starts_with(prefix.clone()) && (!e.name.starts_with(".") || prefix.starts_with(".")) {
+            matches.push((e.name.clone(), e.kind is .Dir))
+        }
+    }
+    matches.sort_by { a, b => a.0.cmp(b.0) }
+    if matches.len() == 0 {
+        app.modal_hint = "No matching files"
+        return
+    }
+    let base_end: u64 = 0
+    for i in 0..input.len() {
+        if input.byte(i) == '/' {
+            base_end = i + 1
+        }
+    }
+    let base_prefix = input[0..base_end].clone()
+    if matches.len() == 1 {
+        let name = matches[0].0.clone()
+        let is_dir = matches[0].1
+        let suffix = if is_dir { "/" } else { "" }
+        app.modal_input = "${base_prefix}${name}${suffix}"
+        app.modal_hint = ""
+        return
+    }
+    let common = matches[0].0.clone()
+    for i in 1..matches.len() {
+        while !matches[i].0.starts_with(common.clone()) {
+            common = pop_last_scalar(common)
+        }
+    }
+    if common.len() > prefix.len() {
+        app.modal_input = "${base_prefix}$common"
+    }
+    let preview: Vec<str> = []
+    let limit = if matches.len() < 5 { matches.len() } else { 5 }
+    for i in 0..limit {
+        let name = matches[i].0.clone()
+        if matches[i].1 {
+            preview.push("${name}/")
+        } else {
+            preview.push(name)
+        }
+    }
+    let suffix = if matches.len() > 5 { " …" } else { "" }
+    app.modal_hint = "Matches: ${std.text.join(preview, "  ")}$suffix"
 }
 
 pub fn App.submit_local_modal(mut app: App) needs { std.sys.Env, std.sys.Fs } {
@@ -1515,8 +2203,10 @@ pub fn App.settings_field_value(app: App) -> str needs { std.sys.Env } {
             }
             .None => "No course selected"
         }
-    } else {
+    } else if app.settings_selected == 2 {
         boodle.config.display_download_dir(app.config)
+    } else {
+        boodle.config.display_course_download_dir(app.config, app.active_course_id)
     }
 }
 

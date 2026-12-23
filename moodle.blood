@@ -1,6 +1,7 @@
 namespace boodle.moodle
 
 const MOBILE_SERVICE: str = "moodle_mobile_app"
+pub const DEFAULT_SSO_URL_SCHEME: str = "boodle"
 const USER_AGENT: str = "boodle/0.1.0"
 
 @derive(std.Eq, std.Show)
@@ -91,11 +92,62 @@ pub fn generate_passport() -> str needs { std.sys.Clock } {
 }
 
 pub fn build_sso_launch_url(base_url: str, passport: str) -> str fails { boodle.error.Error } {
-    let base = normalize_base_url(base_url)?
-    let url = "$base/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport="
+    build_sso_launch_url_with_options(base_url, .None, passport, DEFAULT_SSO_URL_SCHEME)?
+}
+
+pub fn build_sso_launch_url_with_options(
+    base_url: str,
+    launch_url: Option<str>,
+    passport: str,
+    urlscheme: str,
+) -> str fails { boodle.error.Error } {
+    if !is_valid_urlscheme(urlscheme) {
+        fail boodle.error.Error.InvalidUrl("invalid urlscheme '$urlscheme'")
+    }
+    let base = match launch_url {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let raw_launch = raw.trim()
+            let parsed = try {
+                std.url.parse(raw_launch)?
+            } catch {
+                std.Malformed { .. } => fail boodle.error.Error.InvalidUrl("could not parse launch URL")
+            }
+            if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.is_empty() {
+                fail boodle.error.Error.InvalidUrl("invalid launch URL '$raw_launch'")
+            }
+            parsed.text
+        }
+        _ => {
+            let normalized = normalize_base_url(base_url)?
+            "$normalized/admin/tool/mobile/launch.php"
+        }
+    }
+    let url = ""
+    std.url.push_with_query(mut url, base, "service", MOBILE_SERVICE)
+    url.push("&passport=")
     std.url.encode_form(mut url, passport)
-    url.push("&urlscheme=moodlemobile")
+    url.push("&urlscheme=")
+    std.url.encode_form(mut url, urlscheme)
     url
+}
+
+priv fn is_valid_urlscheme(scheme: str) -> bool {
+    if scheme.is_empty() {
+        return false
+    }
+    for i in 0..scheme.len() {
+        let b = scheme.byte(i)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        if i == 0 {
+            if !alpha {
+                return false
+            }
+        } else if !alpha && !digit && b != '+' && b != '-' && b != '.' {
+            return false
+        }
+    }
+    true
 }
 
 pub fn parse_token_input(raw: str) -> ParsedToken fails { boodle.error.Error } {
@@ -104,7 +156,25 @@ pub fn parse_token_input(raw: str) -> ParsedToken fails { boodle.error.Error } {
         fail boodle.error.Error.InvalidToken("input is empty")
     }
     if extract_mobile_token_payload(trimmed) is .Some(encoded) {
-        return decode_mobile_token_payload(encoded)?
+        let first: Result<ParsedToken, boodle.error.Error> = try {
+            .Ok(decode_mobile_token_payload(encoded)?)
+        } catch {
+            err => .Err(err)
+        }
+        match first {
+            .Ok(token) => return token,
+            .Err(err) => {
+                // Browser-normalized authority URLs may append a trailing slash.
+                let end = encoded.len()
+                while end > 0 && encoded.byte(end - 1) == '/' {
+                    end -= 1
+                }
+                if end < encoded.len() {
+                    return decode_mobile_token_payload(encoded[0..end].clone())?
+                }
+                fail err
+            }
+        }
     }
     let direct: Option<ParsedToken> = try {
         .Some(decode_mobile_token_payload(trimmed)?)
@@ -122,7 +192,7 @@ pub fn parse_token_input(raw: str) -> ParsedToken fails { boodle.error.Error } {
             signature: .None,
         }
     }
-    fail boodle.error.Error.InvalidToken("expected a moodlemobile://token=... URL or a raw wstoken")
+    fail boodle.error.Error.InvalidToken("expected a boodle://token=... or moodlemobile://token=... URL, or a raw wstoken")
 }
 
 priv fn extract_mobile_token_payload(input: str) -> Option<str> {
@@ -395,6 +465,27 @@ pub fn MoodleClient.get_user_courses(
     parse_courses(move raw)
 }
 
+priv fn effective_url_port(scheme: str, port: Option<u16>) -> u16 {
+    match port {
+        .Some(p) => p,
+        .None => if scheme == "https" { 443 } else { 80 }
+    }
+}
+
+priv fn is_moodle_site_url(client: MoodleClient, parsed: std.url.Url) -> bool {
+    let base = try { std.url.parse(client.base_url)? } catch { std.Malformed { .. } => return false }
+    if base.scheme != parsed.scheme
+        || base.host != parsed.host
+        || effective_url_port(base.scheme, base.port) != effective_url_port(parsed.scheme, parsed.port)
+    {
+        return false
+    }
+    let base_path = trim_end_set(base.path, "/")
+    base_path.is_empty()
+        || parsed.path == base_path
+        || parsed.path.starts_with("${base_path}/")
+}
+
 pub fn MoodleClient.authenticated_url(
     client: MoodleClient,
     raw_url: str,
@@ -412,13 +503,17 @@ pub fn MoodleClient.authenticated_url(
             has_token = true
         }
     }
-    if has_token {
+    if has_token || !is_moodle_site_url(client, parsed) {
         parsed.text
     } else {
         let url = ""
         std.url.push_with_query(mut url, parsed.text, "token", client.wstoken)
         url
     }
+}
+
+pub fn MoodleClient.browser_url(client: MoodleClient, raw_url: str) -> str {
+    client.authenticated_url(raw_url) ?? raw_url.clone()
 }
 
 pub fn MoodleClient.fetch_authenticated_text(
@@ -490,7 +585,7 @@ pub fn parse_courses(move raw: Vec<RawCourse>) -> Vec<boodle.model.Course> {
             id: c.id,
             shortname: decode_html_entities(c.shortname ?? ""),
             fullname: decode_html_entities(fullname),
-            summary: c.summary ?? "",
+            summary: strip_html(c.summary ?? ""),
             is_favourite: c.isfavourite ?? false,
             hidden: c.hidden ?? false,
             progress: c.progress,
@@ -1096,6 +1191,149 @@ priv fn collect_bare_links(text: str, mut links: Vec<boodle.model.TextLink>) {
     }
 }
 
+const FILE_EXTENSIONS: [str; 70] = [
+    "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "ods", "odp", "rtf", "zip",
+    "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "txt", "md", "csv", "tsv", "json", "xml",
+    "yaml", "yml", "toml", "typ", "tex", "rst", "ipynb", "rs", "c", "h", "cc", "cpp", "hpp",
+    "py", "ml", "mli", "hs", "java", "js", "ts", "tsx", "jsx", "sh", "sql", "css", "png",
+    "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "mp3", "wav", "ogg", "flac", "m4a",
+    "mp4", "mov", "avi", "mkv", "webm", "epub", "mobi"
+]
+
+priv fn query_pairs_of(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        match find_opt(part, "=") {
+            .Some(eq) => out.push((
+                percent_decode(part[0..eq].clone()),
+                percent_decode(part[eq + 1..].clone()),
+            )),
+            .None => out.push((percent_decode(part.clone()), "")),
+        }
+    }
+    out
+}
+
+pub fn is_file_url(raw_url: str) -> bool {
+    let parsed = try {
+        std.url.parse(raw_url)?
+    } catch {
+        std.Malformed { .. } => return false
+    }
+    let path = std.text.lower(parsed.path.clone())
+    if path.contains("pluginfile.php") || path.contains("draftfile.php") {
+        return true
+    }
+    let query = parsed.query ?? ""
+    for pair in query_pairs_of(query) {
+        let key = std.text.lower(pair.0)
+        let value = std.text.lower(pair.1)
+        if key == "forcedownload" && (value == "1" || value == "true") {
+            return true
+        }
+    }
+    let filename = match last_path_segment(path.clone()) {
+        .Some(f) => f,
+        .None => return false
+    }
+    let dot = match find_opt(filename.clone(), ".") {
+        .Some(_) => {
+            let idx: Option<u64> = .None
+            let bytes = filename.len()
+            for i in 0..bytes {
+                if filename.byte(i) == '.' {
+                    idx = .Some(i)
+                }
+            }
+            match idx {
+                .Some(i) => i,
+                .None => return false
+            }
+        }
+        .None => return false
+    }
+    if dot + 1 >= filename.len() {
+        return false
+    }
+    let extension = filename[dot + 1..filename.len()].clone()
+    for ext in FILE_EXTENSIONS {
+        if ext == extension {
+            return true
+        }
+    }
+    false
+}
+
+priv fn last_path_segment(path: str) -> Option<str> {
+    let parts = path.split("/")
+    let found: Option<str> = .None
+    for part in parts {
+        if !part.is_empty() {
+            found = .Some(part.clone())
+        }
+    }
+    found
+}
+
+priv fn is_reserved_download_name(name: str) -> bool {
+    let lower = std.text.lower(name.clone())
+    lower == "pluginfile.php"
+        || lower == "draftfile.php"
+        || lower == "tokenpluginfile.php"
+        || lower == "view.php"
+}
+
+pub fn filename_from_url(raw_url: str) -> str {
+    let parsed = try {
+        std.url.parse(raw_url)?
+    } catch {
+        std.Malformed { .. } => return "download"
+    }
+    let candidate = last_path_segment(parsed.path.clone()) ?? ""
+    let decoded = percent_decode(candidate)
+    let chosen = decoded
+    if chosen.is_empty() || is_reserved_download_name(chosen.clone()) {
+        let query = parsed.query ?? ""
+        for pair in query_pairs_of(query) {
+            let key = std.text.lower(pair.0)
+            if key == "file" || key == "filename" {
+                let value = pair.1
+                let parts = value.split("/")
+                let back_parts = value.split("\\")
+                let from_forward: Option<str> = .None
+                for p in parts {
+                    if !p.is_empty() { from_forward = .Some(p.clone()) }
+                }
+                let from_back: Option<str> = .None
+                for p in back_parts {
+                    if !p.is_empty() { from_back = .Some(p.clone()) }
+                }
+                let selected_name: Option<str> = match from_forward {
+                    .Some(name) => .Some(name),
+                    .None => from_back
+                }
+                match selected_name {
+                    .Some(name) => chosen = name,
+                    .None => {}
+                }
+                break
+            }
+        }
+    }
+    if is_reserved_download_name(chosen.clone()) {
+        chosen = ""
+    }
+    let trimmed = chosen.trim().clone()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download"
+    } else {
+        trimmed
+    }
+}
+
 pub fn extract_links(text: str) -> Vec<boodle.model.TextLink> {
     let links: Vec<boodle.model.TextLink> = []
     let rest = text.clone()
@@ -1321,7 +1559,25 @@ test "normalize_base_url_handles_bare_hosts_and_trailing_slashes" {
 
 test "build_sso_launch_url_formats_query" {
     let url = build_sso_launch_url("skos.ii.uni.wroc.pl", "42")?
-    assert url == "https://skos.ii.uni.wroc.pl/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=42&urlscheme=moodlemobile"
+    assert url == "https://skos.ii.uni.wroc.pl/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=42&urlscheme=boodle"
+}
+
+test "build_sso_launch_url_with_options_supports_custom_launch_and_validates_scheme" {
+    let custom = build_sso_launch_url_with_options(
+        "skos.ii.uni.wroc.pl",
+        .Some("https://skos.ii.uni.wroc.pl/custom/launch.php"),
+        "abc",
+        "moodlemobile",
+    )?
+    assert custom == "https://skos.ii.uni.wroc.pl/custom/launch.php?service=moodle_mobile_app&passport=abc&urlscheme=moodlemobile"
+    let bad_scheme: Result<str, boodle.error.Error> = try {
+        .Ok(build_sso_launch_url_with_options("skos.ii.uni.wroc.pl", .None, "abc", "123bad")?)
+    } catch { err => .Err(err) }
+    assert bad_scheme is .Err(_)
+    let bad_launch: Result<str, boodle.error.Error> = try {
+        .Ok(build_sso_launch_url_with_options("skos.ii.uni.wroc.pl", .Some("ftp://example.edu/launch.php"), "abc", "boodle")?)
+    } catch { err => .Err(err) }
+    assert bad_launch is .Err(_)
 }
 
 test "parse_token_input_decodes_two_and_three_part_mobile_urls" {
@@ -1348,6 +1604,10 @@ test "parse_token_input_handles_percent_encoding_and_raw_tokens" {
     let encoded = std.enc.base64_str(raw_sig.view_of(), .Standard).replace("=", "%3D")
     let parsed = parse_token_input("moodlemobile://token=$encoded")?
     assert parsed.wstoken == "tok123"
+    let boodle_parsed = parse_token_input("boodle://token=$encoded")?
+    assert boodle_parsed.wstoken == "tok123"
+    let with_slash = parse_token_input("boodle://token=$encoded/")?
+    assert with_slash.wstoken == "tok123"
     let raw = parse_token_input("0123456789abcdef0123456789abcdef")?
     assert raw.wstoken == "0123456789abcdef0123456789abcdef"
     assert raw.privatetoken == .None
@@ -1359,6 +1619,30 @@ test "authenticated_url_appends_token_only_when_missing" {
     assert added == "https://example.edu/pluginfile.php/1/a.pdf?x=1&token=tok"
     let existing = client.authenticated_url("https://example.edu/pluginfile.php/1/a.pdf?token=keep")?
     assert existing == "https://example.edu/pluginfile.php/1/a.pdf?token=keep"
+    let other = client.authenticated_url("https://other.example.edu/a.pdf")?
+    assert other == "https://other.example.edu/a.pdf"
+    let evil = client.authenticated_url("https://example.edu.evil.test/a.pdf")?
+    assert evil == "https://example.edu.evil.test/a.pdf"
+    assert client.browser_url("https://other.example.edu/a.pdf") == "https://other.example.edu/a.pdf"
+}
+
+test "detects_file_links_and_extracts_filename" {
+    assert is_file_url("https://moodle.local/webservice/pluginfile.php/1/mod_page/content/0/slides.pdf?token=x")
+    assert is_file_url("https://moodle.local/pluginfile.php/1/mod_forum/attachment/1/notes")
+    assert is_file_url("https://example.edu/files/archive.zip")
+    assert !is_file_url("https://example.edu/slides?a=1&b=2")
+    assert !is_file_url("https://example.edu/page.html")
+    assert filename_from_url("https://moodle.local/webservice/pluginfile.php/1/mod_page/content/0/Lecture%201.pdf?token=x") == "Lecture 1.pdf"
+    assert filename_from_url("https://moodle.local/webservice/pluginfile.php?file=%2F1%2Fmod_page%2Fcontent%2F0%2Fslides.pdf&token=x") == "slides.pdf"
+    assert filename_from_url("https://example.edu/download") == "download"
+}
+
+test "parse_courses_strips_html_summary" {
+    let raw = std.json.decode<Vec<RawCourse>>(r#"[
+        {"id":1,"shortname":"AN","fullname":"Numerical Analysis","summary":"<p>Hello <b>world</b></p>"}
+    ]"#)?
+    let courses = parse_courses(move raw)
+    assert courses[0].summary == "Hello world"
 }
 
 test "check_api_error_detects_moodle_exception_payload" {

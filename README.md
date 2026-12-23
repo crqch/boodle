@@ -12,34 +12,43 @@ The saved session is written atomically with mode `0600`.
 Ported from Noodle's `moodle.rs`, `session.rs`, `paths.rs`, `config.rs`, `state.rs`,
 `cache.rs`, `dates.rs`, `appearance.rs`, `downloads.rs`, `fake.rs`, and `tui.rs`:
 
-- **CLI:** `auth` (SSO or `--password`), `status [--verify]`, `courses`, `fetch`, `logout`,
-  `config download-dir [PATH | --reset]`, `--help`, `--version`, and the TUI (`boodle` or
+- **CLI:** `auth` (seamless browser SSO via registered `boodle://` handler, `--manual` paste fallback, or
+  `--password`), `auth-callback <URL>` (desktop handler target), `status [--verify]`, `courses`, `fetch`,
+  `logout`, `config download-dir [PATH | --reset]`,
+  `config course-dir <COURSE> [PATH | --reset]`, `--help`, `--version`, and the TUI (`boodle` or
   `boodle --fake`).
 - **Moodle client:** URL normalization, SSO launch URL/passport, mobile-token parsing,
   password login, site info, courses, course contents (sections/modules/files), pages, forum
   discussions/posts, assignment details + submission status, course assignments, authenticated
-  URLs, downloads, and Moodle API error mapping (`invalidtoken` / `tokenexpired`).
+  URLs, downloads, file-link detection/naming, and Moodle API error mapping (`invalidtoken` /
+  `tokenexpired`). HTML is stripped from course/section/module/forum/assignment content.
+- **Auth callback:** writes `$XDG_DATA_HOME/applications/boodle-auth.desktop` (or
+  `~/.local/share/applications`) and registers `x-scheme-handler/boodle` via `xdg-mime`/`gio`;
+  a `0600` Unix socket in `$XDG_RUNTIME_DIR/boodle/` receives the redirect from the browser.
 - **Persistence:** XDG paths, `0600` atomic session, `config.json` (theme, course themes,
-  download directory), `state.json` (done markers, weekly marks, attached local files and
-  companion PDFs), `cache.json` (courses + sections keyed by site and user).
+  app-wide download directory, per-course download directories), `state.json` (done markers,
+  weekly marks, attached local files and companion PDFs), `cache.json` (courses + sections keyed
+  by site and user).
 - **TUI (`pkg/tui`):**
-  - Sidebar with academic-term groups, archived toggle (`H`), `/` live search, favourites,
-    progress, click/scroll support, 10 colour themes with first-run picker and live preview.
-  - Course outline with sections, modules, current-week highlight, completion checkboxes,
-    weekly marks (`m`), attached local files (`a`), fold/unfold (`Enter`/`Space`, `z`/`Z`).
+  - Sidebar with academic-term groups, only the current term open initially, archived toggle (`H`),
+    `/` live search (courses or current course content), favourites, progress, click/scroll
+    support, 10 colour themes with first-run picker and live preview.
+  - Course outline with sections, modules, current-week auto-open (other sections and undated
+    courses start collapsed), completion checkboxes, weekly marks (`m`), attached local files
+    (`a` with Tab path completion), fold/unfold (`Enter`/`Space`, `z`/`Z`).
   - Detail views: module text/page content, file lists, URL/label pages, forum discussion
     list and thread with attachments, assignment view with due date/status/grade, and text
-    preview for local files and downloaded text.
+    preview for local files and downloaded text (HTML files are rendered as text).
   - Actions: download file/all (`d`/`D`), open via `xdg-open` (`o`), open links (`g`, `1–9`
-    picker), mark done (`x`), compile `.typ`/`.tex` (`c`), open/link companion PDF (`p`/`P`),
-    unlink local file (`Delete`), upcoming deadlines modal (`u`), settings modal (`t`), help
-    (`?`).
+    picker with authenticated Moodle URLs and `[FILE]`/`[LINK]` marking, `Space` mark, `a` all
+    files, `d`/`D` download), mark done (`x`), compile `.typ`/`.tex` (`c`), open/link companion
+    PDF (`p`/`P`), unlink local file (`Delete`), upcoming deadlines modal (`u`), settings modal
+    (`t`, including per-course download dir), help (`?`).
   - Live network calls are synchronous (curl subprocess); startup loads disk cache, then
     refreshes courses/sections before entering the TUI, and `r` refreshes on demand.
 
 Not ported yet: inline Kitty image preview (images open via `xdg-open`), `$EDITOR` launch
-from inside the TUI, path Tab-completion in the attach-file modal, and background/asynchronous
-refresh.
+from inside the TUI, and background/asynchronous refresh.
 
 ## Build and test
 
@@ -49,7 +58,7 @@ Requires Blood 0.0.19 and Clang 16+.
 blood check
 blood test
 blood build -o ./boodle
-blood lint main.blood app.blood tui.blood tui_view.blood tui_tests.blood moodle.blood \
+blood lint main.blood app.blood tui.blood tui_view.blood tui_tests.blood moodle.blood auth.blood \
   model.blood fake.blood dates.blood config.blood state.blood cache.blood appearance.blood \
   downloads.blood paths.blood session.blood error.blood
 ```

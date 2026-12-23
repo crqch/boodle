@@ -33,16 +33,18 @@ pub fn sanitize_segment(raw: str) -> str {
     }
 }
 
-pub fn target_path(
-    base_dir: str,
-    course: boodle.model.Course,
+pub fn course_dir(base_dir: str, course: boodle.model.Course) -> str {
+    let label = course.shortname.trim()
+    let course_label = if label.is_empty() { course.fullname.clone() } else { label.clone() }
+    std.path.join(base_dir, sanitize_segment(course_label))
+}
+
+pub fn target_path_in_dir(
+    course_dir: str,
     section_name: str,
     file: boodle.model.ModuleFile,
 ) -> str {
-    let label = course.shortname.trim()
-    let course_label = if label.is_empty() { course.fullname.clone() } else { label.clone() }
-    let path = std.path.join(base_dir, sanitize_segment(course_label))
-    path = std.path.join(path, sanitize_segment(section_name))
+    let path = std.path.join(course_dir, sanitize_segment(section_name))
     let segments = file.filepath.split("/")
     for seg in segments {
         let parts = seg.split("\\")
@@ -124,6 +126,7 @@ pub fn compile_source(path: str) -> Result<str, str> needs { std.sys.Process, st
         std.sys.arg(mut cmd, filename)
     } else {
         std.sys.arg(mut cmd, "-interaction=nonstopmode")
+        std.sys.arg(mut cmd, "-halt-on-error")
         std.sys.arg(mut cmd, filename)
     }
     std.sys.in_dir(mut cmd, parent)
@@ -178,8 +181,12 @@ test "target_path builds structured download location" {
         timemodified: .None,
         mimetype: .Some("text/plain"),
     }
-    let dest = target_path("/tmp/boodle", course, "Week 1", file)
+    let dir = course_dir("/tmp/boodle", course)
+    assert dir == "/tmp/boodle/AiSD-2026"
+    let dest = target_path_in_dir(dir, "Week 1", file.clone())
     assert dest == "/tmp/boodle/AiSD-2026/Week 1/code/examples/karatsuba.rs"
+    let custom = target_path_in_dir("/tmp/custom-dir", "Week 1", file)
+    assert custom == "/tmp/custom-dir/Week 1/code/examples/karatsuba.rs"
 }
 
 test "detects image and text files" {

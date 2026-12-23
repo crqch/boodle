@@ -6,37 +6,39 @@ priv fn draw_sidebar(app: App, mut v: tui.View<Msg>) {
         v.text("boodle", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
         v.text(app.site_label, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
         v.divider(foreground: th.border, border: .Single)
-        let search_bg = if app.filter_active { th.selected } else { th.base }
-        let search_text = if app.filter_active {
+        let is_searching = app.filter_active && !app.focus_content
+        let has_course_query = !app.focus_content && app.filter_query.len() > 0
+        let search_bg = if is_searching { th.selected } else { th.base }
+        let search_text = if is_searching {
             "/${app.filter_query}_"
-        } else if app.filter_query.len() > 0 {
+        } else if has_course_query {
             "/${app.filter_query}"
         } else {
             "Press / to search"
         }
         v.row_keyed("search", width: .Fill, height: .fixed(1), background: search_bg, padding: .x(1)) { v =>
-            v.text(search_text, foreground: if app.filter_query.len() > 0 || app.filter_active { th.text.foreground } else { th.faint.foreground })
+            v.text(search_text, foreground: if has_course_query || is_searching { th.text.foreground } else { th.faint.foreground })
         }
         v.divider(foreground: th.border, border: .Single)
         let offset: u32 = if app.selected_course > 10 { (app.selected_course - 10).to_u32() } else { 0u32 }
         v.scroll("courses", width: .Fill, height: .Fill, scrollbar: true, offset_y: offset) { v =>
-            let groups = app.grouped_courses()
-            let course_idx: u64 = 0
-            for gi in 0..groups.len() {
-                let group = groups[gi]
-                let collapsed = app.is_year_collapsed(group.label.clone())
-                let arrow = if collapsed { "▸" } else { "▾" }
-                let label_color = if group.is_current { th.accent.foreground } else { th.quiet.foreground }
-                v.row_keyed("group-${gi}", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
-                    v.text("$arrow ${group.label}", foreground: label_color, bold: group.is_current, width: .Fill)
-                    v.text("${group.courses.len()}", foreground: th.faint.foreground)
-                }
-                v.on_click(Msg.GroupClick(gi))
-                if !collapsed {
-                    for c in group.courses {
-                        let selected = course_idx == app.selected_course
-                        let bg = if selected { th.selected } else { th.base }
-                        let fg = if selected { th.title.foreground } else { th.text.foreground }
+            let rows = app.sidebar_rows()
+            for i in 0..rows.len() {
+                let selected = i == app.selected_course
+                match rows[i] {
+                    .Group { index: _, label, is_current, collapsed, count } => {
+                        let bg = if selected && !app.focus_content { th.selected } else { th.base }
+                        let arrow = if collapsed { "▸" } else { "▾" }
+                        let label_color = if is_current { th.accent.foreground } else { th.quiet.foreground }
+                        v.row_keyed("group-${i}", width: .Fill, height: .fixed(1), background: bg, gap: 1, padding: .x(1)) { v =>
+                            v.text("$arrow ${label}", foreground: label_color, bold: is_current, width: .Fill)
+                            v.text("(${count})", foreground: if is_current { th.accent.foreground } else { th.faint.foreground })
+                        }
+                        v.on_click(Msg.GroupClick(i))
+                    }
+                    .Course { id: _, course: c } => {
+                        let bg = if selected && !app.filter_active { th.selected } else { th.base }
+                        let fg = if selected && !app.filter_active { th.title.foreground } else { th.text.foreground }
                         let star = if c.is_favourite { "*" } else { " " }
                         let prog = match c.progress {
                             .Some(p) => "${p.to_u64()}%",
@@ -51,11 +53,10 @@ priv fn draw_sidebar(app: App, mut v: tui.View<Msg>) {
                             v.text(c.fullname, foreground: th.quiet.foreground, width: .Fill)
                         }
                         v.on_click(Msg.CourseClick(c.id))
-                        course_idx += 1
                     }
                 }
             }
-            if groups.len() == 0 {
+            if rows.len() == 0 {
                 v.text("No courses match", foreground: th.quiet.foreground)
             }
         }
@@ -87,6 +88,10 @@ priv fn draw_outline(app: App, mut v: tui.View<Msg>) {
             if course.summary.len() > 0 {
                 v.text(course.summary, foreground: th.quiet.foreground, wrap: true)
             }
+            if app.focus_content && (app.filter_active || app.filter_query.len() > 0) {
+                let cursor = if app.filter_active { "_" } else { "" }
+                v.text("/ ${app.filter_query}$cursor", foreground: th.text.foreground)
+            }
             v.divider(foreground: th.border, border: .Single)
             let rows = app.outline_rows()
             if rows.len() == 0 {
@@ -99,19 +104,40 @@ priv fn draw_outline(app: App, mut v: tui.View<Msg>) {
                 for i in 0..rows.len() {
                     let selected = i == app.selected_row && app.focus_content
                     match rows[i] {
-                        .Section { section_id, name, module_count, done_count, done, score, is_current, collapsed, .. } => {
+                        .Section { section_id, name, summary, module_count, done_count, done, score, is_current, collapsed, .. } => {
                             let bg = if selected { th.selected } else { th.base }
                             let fg = if selected { th.title.foreground } else if is_current { th.accent.foreground } else { th.title.foreground }
-                            let arrow = if collapsed { "▸" } else { "▾" }
-                            let mark = if done { "[x]" } else { "[ ]" }
-                            let week = if is_current { " ●" } else { "" }
-                            let score_text = match score {
-                                .Some(s) => "  ★ ${s.format_short()}",
-                                .None => ""
+                            let is_description_only = module_count == 0 && !summary.trim().is_empty()
+                            let prefix = if module_count == 0 {
+                                if done { "✓ " } else { "  " }
+                            } else if done {
+                                if collapsed { "▸ ✓ " } else { "▾ ✓ " }
+                            } else if collapsed {
+                                "▸ "
+                            } else {
+                                "▾ "
                             }
+                            let parts: Vec<str> = []
+                            if is_current {
+                                parts.push("this week")
+                            }
+                            match score {
+                                .Some(s) => parts.push("${s.format_short()} pts"),
+                                .None => {}
+                            }
+                            if is_description_only {
+                                parts.push(if done { "info ✓" } else { "info" })
+                            } else if done && module_count > 0 {
+                                parts.push("$done_count/$module_count ✓")
+                            } else if done {
+                                parts.push("✓")
+                            } else if done_count > 0 {
+                                parts.push("$done_count/$module_count")
+                            }
+                            let right_label = std.text.join(parts, " · ")
                             v.row_keyed("sec-${section_id}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
-                                v.text("$arrow $mark $name$week", foreground: fg, bold: true, width: .Fill)
-                                v.text("$done_count/$module_count$score_text", foreground: th.quiet.foreground)
+                                v.text("$prefix$name", foreground: fg, bold: true, width: .Fill)
+                                v.text(right_label, foreground: if done || is_current || score is .Some(_) { th.accent.foreground } else { th.quiet.foreground })
                             }
                             v.on_click(Msg.SectionClick(section_id))
                         }
@@ -453,8 +479,8 @@ priv fn draw_settings(app: App, mut v: tui.View<Msg>) needs { std.sys.Env } {
     v.overlay("settings", width: .fixed(74), height: .Hug, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: .all(1), anchor: .Center, trap_focus: true) { v =>
         v.text("Settings", foreground: th.title.foreground, bold: true)
         v.divider(foreground: th.border, border: .Single)
-        let labels = ["Default theme", "This course theme", "Download directory"]
-        for i in 0..3 {
+        let labels = ["Default theme", "This course theme", "Default download dir", "This course dir"]
+        for i in 0..4 {
             let selected = i == app.settings_selected
             let bg = if selected { th.selected } else { th.overlay }
             let fg = if selected { th.title.foreground } else { th.text.foreground }
@@ -476,8 +502,10 @@ priv fn draw_settings(app: App, mut v: tui.View<Msg>) needs { std.sys.Env } {
                     }
                     .None => "No course selected"
                 }
-            } else {
+            } else if i == 2 {
                 boodle.config.display_download_dir(app.config)
+            } else {
+                boodle.config.display_course_download_dir(app.config, app.active_course_id)
             }
             v.row_keyed("setting-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
                 v.text("${labels[i]}", foreground: th.quiet.foreground, width: .fixed(22))
@@ -490,7 +518,7 @@ priv fn draw_settings(app: App, mut v: tui.View<Msg>) needs { std.sys.Env } {
             v.text("Path: ${app.settings_input}_", foreground: th.accent.foreground, wrap: true)
             v.text("Enter save   Ctrl+U clear   Esc cancel", foreground: th.quiet.foreground)
         } else if app.settings_status.len() > 0 {
-            v.text(app.settings_status, foreground: th.accent.foreground)
+            v.text(app.settings_status, foreground: th.accent.foreground, wrap: true)
         }
         v.text("↑↓ select   ←→ cycle theme   Enter edit/cycle   Esc close", foreground: th.quiet.foreground)
     }
@@ -508,16 +536,24 @@ priv fn draw_links(app: App, mut v: tui.View<Msg>) {
             let bg = if selected { th.selected } else { th.overlay }
             let fg = if selected { th.title.foreground } else { th.text.foreground }
             let num = i + 1
+            let is_file = boodle.moodle.is_file_url(link.url.clone())
+            let kind = if is_file { "FILE" } else { "LINK" }
+            let marker = if is_file {
+                if app.links_marked.contains(i) { "[x] " } else { "[ ] " }
+            } else {
+                "    "
+            }
+            let right_url = if link.label == link.url { "" } else { link.url.clone() }
             v.row_keyed("link-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1) { v =>
                 v.text("${num}.", foreground: th.accent.foreground, width: .fixed(3))
+                v.text(marker, foreground: if is_file { th.accent.foreground } else { th.quiet.foreground })
+                v.text("[$kind]", foreground: if is_file { th.accent.foreground } else { th.quiet.foreground }, attributes: if is_file { th.accent.attributes } else { th.quiet.attributes })
                 v.text(link.label.clone(), foreground: fg, width: .Fill)
-            }
-            v.row_keyed("link-url-${i}", width: .Fill, height: .fixed(1), background: bg, padding: .x(2)) { v =>
-                v.text(link.url.clone(), foreground: th.link.foreground, width: .Fill)
+                v.text(right_url, foreground: th.quiet.foreground)
             }
             v.on_click(Msg.LinkClick(i))
         }
-        v.text("↑↓ select   Enter/1–9 open   Esc close", foreground: th.quiet.foreground)
+        v.text("Space mark   a all files   Enter/1–9 open   d download   D download all   Esc close", foreground: th.quiet.foreground)
     }
     v.on_backdrop_click(Msg.LinksClose)
 }

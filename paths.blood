@@ -53,6 +53,27 @@ pub fn data_dir_in(data_home: Option<str>, home: Option<str>) -> Option<str> {
     }
 }
 
+pub fn applications_dir_in(data_home: Option<str>, home: Option<str>) -> Option<str> {
+    match xdg_dir_from(data_home, home, ".local/share") {
+        .Some(dir) => .Some(std.path.join(dir, "applications")),
+        .None => .None
+    }
+}
+
+pub fn auth_socket_path_in(
+    runtime_dir: Option<str>,
+    data_home: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    if runtime_dir is .Some(dir) && !dir.is_empty() {
+        return .Some(std.path.join(std.path.join(dir, APP_NAME), "auth-callback.sock"))
+    }
+    match xdg_dir_from(data_home, home, ".local/share") {
+        .Some(dir) => .Some(std.path.join(std.path.join(dir, APP_NAME), "auth-callback.sock")),
+        .None => .None
+    }
+}
+
 pub fn state_path_in(data_home: Option<str>, home: Option<str>) -> Option<str> {
     match data_dir_in(data_home, home) {
         .Some(dir) => .Some(std.path.join(dir, "state.json")),
@@ -85,6 +106,18 @@ pub fn expand_tilde(raw: str) -> str needs { std.sys.Env } {
 
 pub fn state_path() -> Option<str> needs { std.sys.Env } {
     state_path_in(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+}
+
+pub fn applications_dir() -> Option<str> needs { std.sys.Env } {
+    applications_dir_in(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+}
+
+pub fn auth_socket_path() -> Option<str> needs { std.sys.Env } {
+    auth_socket_path_in(
+        std.sys.Env.var("XDG_RUNTIME_DIR"),
+        std.sys.Env.var("XDG_DATA_HOME"),
+        std.sys.Env.var("HOME"),
+    )
 }
 
 pub fn cache_path() -> Option<str> needs { std.sys.Env } {
@@ -150,6 +183,19 @@ test "download dir follows XDG_DOWNLOAD_DIR then HOME" {
     assert d == .Some("/mnt/files/boodle")
     let h = default_download_dir_in(.None, .Some("/home/me"))
     assert h == .Some("/home/me/Downloads/boodle")
+}
+
+test "applications dir follows XDG_DATA_HOME then HOME" {
+    assert applications_dir_in(.Some("/custom/data"), .Some("/home/u")) == .Some("/custom/data/applications")
+    assert applications_dir_in(.None, .Some("/home/u")) == .Some("/home/u/.local/share/applications")
+    assert applications_dir_in(.None, .None) == .None
+}
+
+test "auth socket path prefers XDG_RUNTIME_DIR then data dir" {
+    assert auth_socket_path_in(.Some("/run/user/1000"), .Some("/custom/data"), .Some("/home/u")) == .Some("/run/user/1000/boodle/auth-callback.sock")
+    assert auth_socket_path_in(.None, .Some("/custom/data"), .Some("/home/u")) == .Some("/custom/data/boodle/auth-callback.sock")
+    assert auth_socket_path_in(.None, .None, .Some("/home/u")) == .Some("/home/u/.local/share/boodle/auth-callback.sock")
+    assert auth_socket_path_in(.Some(""), .None, .None) == .None
 }
 
 test "write_atomic creates parents and keeps mode 0600 for secrets" {

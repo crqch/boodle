@@ -8,6 +8,7 @@ pub enum Error {
     Api { errorcode: str, message: str }
     Decode(str)
     Io(str)
+    Auth(str)
     Usage(str)
 }
 
@@ -33,6 +34,7 @@ pub fn message(e: Error) -> str {
         }
         .Decode(msg) => "unexpected Moodle response: $msg"
         .Io(msg) => "I/O error: $msg"
+        .Auth(msg) => msg.clone()
         .Usage(msg) => msg.clone()
     }
 }

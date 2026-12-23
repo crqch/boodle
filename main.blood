@@ -10,11 +10,14 @@ USAGE:
     boodle courses                      List your Moodle courses
     boodle fetch <URL>                  Fetch an authenticated Moodle URL to stdout
     boodle logout                       Remove saved Moodle session
-    boodle config download-dir [PATH]   Show or set the download directory
+    boodle config download-dir [PATH]   Show or set the app-wide download directory
+    boodle config course-dir <COURSE> [PATH]
+                                        Show or set a per-course download directory
     boodle --help | --version
 
 AUTH OPTIONS:
     --password       Use username/password login (login/token.php) instead of SSO
+    --manual         Paste the redirect URL or wstoken manually instead of automatic browser callback
     --no-browser     Print the SSO launch URL without running xdg-open
 """
 
@@ -152,6 +155,10 @@ priv fn run() -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         run_auth(args)?
         return
     }
+    if command == "auth-callback" {
+        run_auth_callback(args)?
+        return
+    }
     if command == "status" {
         run_status(args)?
         return
@@ -194,15 +201,18 @@ priv fn run_tui_live() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     let _ = boodle.tui.run_app(mut app)
 }
 
-priv fn run_auth(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { boodle.error.Error } {
+priv fn run_auth(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { boodle.error.Error } {
     let url_arg: Option<str> = .None
     let use_password = false
+    let use_manual = false
     let no_browser = false
 
     for i in 1..args.len() {
         let arg = args[i]
         if arg == "--password" {
             use_password = true
+        } else if arg == "--manual" {
+            use_manual = true
         } else if arg == "--no-browser" {
             no_browser = true
         } else if arg == "-h" || arg == "--help" {
@@ -259,20 +269,35 @@ priv fn run_auth(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.s
         boodle.moodle.login_with_password(base_url, username, password)?
     } else {
         let passport = boodle.moodle.generate_passport()
-        let launch_url = boodle.moodle.build_sso_launch_url(base_url, passport)?
-        say("SSO launch URL:\n  $launch_url\n\n")?
-        if !no_browser {
-            if open_in_browser(launch_url) {
-                say("Opened launch URL in your browser.\n")?
-            } else {
-                say("Could not open browser automatically; open the URL above manually.\n")?
+        let auto_token: Option<boodle.moodle.ParsedToken> = if use_manual {
+            .None
+        } else {
+            try_auto_callback(base_url, passport, no_browser)?
+        };
+
+        if auto_token is .Some(token) {
+            token
+        } else {
+            let launch_url = boodle.moodle.build_sso_launch_url_with_options(
+                base_url,
+                .None,
+                passport,
+                boodle.auth.FALLBACK_SCHEME,
+            )?
+            say("SSO launch URL:\n  $launch_url\n\n")?
+            if !no_browser {
+                if open_in_browser(launch_url) {
+                    say("Opened launch URL in your browser.\n")?
+                } else {
+                    say("Could not open browser automatically; open the URL above manually.\n")?
+                }
             }
+            say("Complete sign-in in your browser, then copy the `moodlemobile://token=...` redirect URL\n")?
+            say("(from your browser's DevTools Network/Console or address bar) or a raw wstoken.\n\n")?
+            let raw_token = reader.prompt_secret("Paste moodlemobile://token=... URL or wstoken (hidden): ")?
+            boodle.moodle.parse_token_input(raw_token)?
         }
-        say("Complete sign-in in your browser, then copy the `moodlemobile://token=...` redirect URL\n")?
-        say("(from your browser's DevTools Network/Console or address bar) or a raw wstoken.\n\n")?
-        let raw_token = reader.prompt_secret("Paste moodlemobile://token=... URL or wstoken (hidden): ")?
-        boodle.moodle.parse_token_input(raw_token)?
-    }
+    };
 
     say("Verifying token with $base_url...\n")?
     let client = boodle.moodle.MoodleClient.new(base_url, parsed_token.wstoken)?
@@ -305,6 +330,64 @@ priv fn run_auth(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.s
     if boodle.paths.session_path() is .Some(path) {
         say("  Session:  $path\n")?
     }
+}
+
+priv fn run_auth_callback(args: Vec<str>) -> () needs { std.sys.Env, std.os.Libc } fails { boodle.error.Error } {
+    if args.len() != 2 {
+        fail boodle.error.Error.Usage("usage: boodle auth-callback <CALLBACK_URL>")
+    }
+    boodle.auth.send_callback(args[1])?
+}
+
+priv fn try_auto_callback(
+    base_url: str,
+    passport: str,
+    no_browser: bool,
+) -> Option<boodle.moodle.ParsedToken> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { boodle.error.Error } {
+    let registered = try {
+        boodle.auth.ensure_scheme_handler_registered()?
+        true
+    } catch {
+        err => {
+            let msg = boodle.error.message(err)
+            say("Could not enable automatic browser callback ($msg); falling back to manual token paste.\n")?
+            false
+        }
+    }
+    if !registered {
+        return .None
+    }
+
+    let listener_res: Result<boodle.auth.CallbackListener, boodle.error.Error> = try {
+        .Ok(boodle.auth.CallbackListener.bind()?)
+    } catch {
+        err => .Err(err)
+    }
+    let listener = match listener_res {
+        .Ok(listener) => listener,
+        .Err(err) => {
+            let msg = boodle.error.message(err)
+            say("Could not start automatic callback listener ($msg); falling back to manual token paste.\n")?
+            return .None
+        }
+    }
+    defer boodle.auth.close_listener(move listener)
+
+    let launch_url = boodle.moodle.build_sso_launch_url(base_url, passport)?
+    say("SSO launch URL:\n  $launch_url\n\n")?
+    if !no_browser {
+        if open_in_browser(launch_url) {
+            say("Opened launch URL in your browser.\n")?
+        } else {
+            say("Could not open browser automatically; open the URL above manually.\n")?
+        }
+    }
+    say("Waiting for browser sign-in to complete (Ctrl+C to cancel)...\n")?
+    say("If your browser does not redirect back automatically, re-run with `boodle auth --manual`.\n")?
+
+    let callback_url = listener.wait_for_callback(std.time.seconds(300))?
+    say("Received sign-in callback from browser.\n")?
+    .Some(boodle.moodle.parse_token_input(callback_url)?)
 }
 
 priv fn run_status(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { boodle.error.Error } {
@@ -380,24 +463,120 @@ priv fn run_fetch(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.
 }
 
 priv fn run_config(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { boodle.error.Error } {
-    if args.len() < 2 || args[1] != "download-dir" {
-        fail boodle.error.Error.Usage("usage: boodle config download-dir [PATH | --reset]")
+    if args.len() < 2 {
+        fail boodle.error.Error.Usage("usage: boodle config download-dir [PATH | --reset] | course-dir <COURSE> [PATH | --reset]")
     }
-    let config = boodle.config.load() ?? boodle.config.default_config()
-    if args.len() == 2 {
-        say("${boodle.config.display_download_dir(config)}\n")?
+    if args[1] == "download-dir" {
+        let config = boodle.config.load() ?? boodle.config.default_config()
+        if args.len() == 2 {
+            say("${boodle.config.display_download_dir(config)}\n")?
+            return
+        }
+        if args.len() > 3 {
+            fail boodle.error.Error.Usage("usage: boodle config download-dir [PATH | --reset]")
+        }
+        if args[2] == "--reset" {
+            config.download_dir = .None
+            boodle.config.save(config)?
+            let resolved = boodle.config.resolved_download_dir(config) ?? "."
+            say("Reset app download directory to $resolved\n")?
+        } else {
+            config.download_dir = .Some(args[2].clone())
+            boodle.config.save(config)?
+            let resolved = boodle.config.resolved_download_dir(config) ?? "."
+            say("Set app download directory to $resolved\n")?
+        }
         return
     }
-    if args.len() > 3 {
-        fail boodle.error.Error.Usage("usage: boodle config download-dir [PATH | --reset]")
+    if args[1] == "course-dir" {
+        if args.len() < 3 {
+            fail boodle.error.Error.Usage("usage: boodle config course-dir <COURSE> [PATH | --reset]")
+        }
+        if args.len() > 4 {
+            fail boodle.error.Error.Usage("usage: boodle config course-dir <COURSE> [PATH | --reset]")
+        }
+        let spec = resolve_course_spec(args[2])?
+        let course_id = spec.0
+        let label = spec.1
+        let config = boodle.config.load() ?? boodle.config.default_config()
+        let default_dir = course_default_dir(config, course_id, label.clone()) ?? "."
+        let course_label = match label {
+            .Some(name) => "${name} (#${course_id})",
+            .None => "#${course_id}"
+        }
+        if args.len() == 3 {
+            match boodle.config.course_download_dir_override(config, course_id) {
+                .Some(custom) => say("${boodle.paths.expand_tilde(custom)}\n")?,
+                .None => say("$default_dir\n")?
+            }
+            return
+        }
+        if args[3] == "--reset" {
+            boodle.config.set_course_download_dir(mut config, course_id, .None)
+            boodle.config.save(config)?
+            let resolved = course_default_dir(config, course_id, label) ?? "."
+            say("Reset course directory for $course_label to $resolved\n")?
+        } else {
+            let path = args[3].clone()
+            boodle.config.set_course_download_dir(mut config, course_id, .Some(path.clone()))
+            boodle.config.save(config)?
+            say("Set course directory for $course_label to ${boodle.paths.expand_tilde(path)}\n")?
+        }
+        return
     }
-    if args[2] == "--reset" {
-        config.download_dir = .None
-    } else {
-        config.download_dir = .Some(args[2].clone())
+    fail boodle.error.Error.Usage("unknown config key '${args[1]}' (supported: download-dir, course-dir)")
+}
+
+priv fn course_default_dir(config: boodle.config.Config, course_id: u64, label: Option<str>) -> Option<str> needs { std.sys.Env } {
+    let base = boodle.config.resolved_download_dir(config) ?? return .None
+    let folder = match label {
+        .Some(name) => name,
+        .None => "course-${course_id}"
     }
-    boodle.config.save(config)?
-    say("Set download directory to ${boodle.config.display_download_dir(config)}\n")?
+    .Some(std.path.join(base, boodle.downloads.sanitize_segment(folder)))
+}
+
+priv fn resolve_course_spec(spec: str) -> (u64, Option<str>) needs { std.sys.Env, std.sys.Fs } fails { boodle.error.Error } {
+    let parsed_id: Option<u64> = try {
+        .Some(std.num.parse_u64(spec)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None
+    }
+    match parsed_id {
+        .Some(id) => {
+            let label: Option<str> = .None
+            match boodle.session.load() ?? .None {
+                .Some(session) => {
+                    let disk = boodle.cache.load(session.base_url, session.user_id)
+                    for course in disk.courses {
+                        if course.id == id {
+                            let name = course.shortname.trim()
+                            if !name.is_empty() {
+                                label = .Some(name.clone())
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            (id, label)
+        }
+        .None => {
+            let session = match boodle.session.load()? {
+                .Some(session) => session,
+                .None => fail boodle.error.Error.Usage("sign in with `boodle auth` first to look up courses by shortname")
+            }
+            let disk = boodle.cache.load(session.base_url, session.user_id)
+            let needle = std.text.lower(spec)
+            for course in disk.courses {
+                if std.text.lower(course.shortname) == needle || std.text.lower(course.fullname) == needle {
+                    return (course.id, .Some(course.shortname.clone()))
+                }
+            }
+            fail boodle.error.Error.Usage("course '$spec' not found in cache (use a numeric course id or launch boodle to refresh)")
+        }
+    }
 }
 
 priv fn run_logout(args: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { boodle.error.Error } {

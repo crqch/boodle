@@ -21,7 +21,7 @@ pub struct LocalFileList {
     pub entries: Vec<LocalEntry>
 }
 
-@derive(std.Json, std.Show)
+@derive(std.Json, std.Show, Copy)
 pub struct SectionScore {
     pub section_id: u64,
     pub score: Score
@@ -298,6 +298,13 @@ pub fn remove_local_entry(mut state: LocalState, section_id: u64, entry_id: u64)
     if removed {
         let _ = remove_u64(mut state.done_modules, entry_id)
     }
+    let kept_lists: Vec<LocalFileList> = []
+    for list in state.local_files {
+        if list.entries.len() > 0 {
+            kept_lists.push(list.clone())
+        }
+    }
+    state.local_files = kept_lists
     removed
 }
 
